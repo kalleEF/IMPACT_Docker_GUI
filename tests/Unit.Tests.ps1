@@ -4654,3 +4654,91 @@ Describe 'Labels, the SSH entry and the Docker context of the personal account (
         }
     }
 }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  The SSH tunnel on the PC (spec 7.3, 7.4): the parts that need no SSH server.
+#  The real tunnel is tested in tests/Tunnel.Tests.ps1.
+# ═══════════════════════════════════════════════════════════════════════════════
+Describe 'Tunnel: argument string, identity rule and failure kinds' -Tag Unit {
+    It 'Builds the ssh arguments of spec 7.3, with quoted paths' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $a = New-ImpactTunnelArgumentString -KeyFile 'C:\Users\Max Mustermann\.ssh\id_ed25519_max' -LogFile 'C:\Users\Max Mustermann\.impact_gui\t.log' `
+                -PcPort 18787 -WorkstationPort 8801 -Account 'max' -Address '192.0.2.10'
+            $a | Should -BeExactly ('-N -T -F none -o ExitOnForwardFailure=yes -o GatewayPorts=no -o BatchMode=yes -o IdentitiesOnly=yes ' +
+                '-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ForwardAgent=no -o ForwardX11=no ' +
+                '-i "C:\Users\Max Mustermann\.ssh\id_ed25519_max" -E "C:\Users\Max Mustermann\.impact_gui\t.log" -L 127.0.0.1:18787:127.0.0.1:8801 max@192.0.2.10')
+            (New-ImpactTunnelArgumentString -KeyFile 'k' -LogFile 'l' -PcPort 1 -WorkstationPort 2 -Account 'a' -Address 'h' -SshPort 2222) | Should -Match ' -p 2222 -L '
+        }
+    }
+
+    It 'Counts a process as our tunnel only when every part of the identity matches' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $record = @{ ComputerName = 'PC1'; ProcessId = 42; StartTimeUtc = '2026-11-28T10:00:00.0000000Z'; SshPath = 'C:\Windows\System32\OpenSSH\ssh.exe'; PcPort = 18787; WorkstationPort = 8801 }
+            $good = @{ ComputerName = 'PC1'; ProcessId = 42; StartTimeUtc = '2026-11-28T10:00:00.0000000Z'; Path = 'C:\Windows\System32\OpenSSH\ssh.exe'; CommandLine = 'ssh.exe -N -L 127.0.0.1:18787:127.0.0.1:8801 a@h' }
+            Test-ImpactTunnelIsOurs -Record $record -Identity $good | Should -BeTrue
+            foreach ($change in @(
+                @{ ComputerName = 'PC2' }, @{ ProcessId = 43 }, @{ StartTimeUtc = '2026-11-28T10:00:01.0000000Z' },
+                @{ Path = 'C:\Tools\ssh.exe' }, @{ CommandLine = 'ssh.exe -N -L 127.0.0.1:18788:127.0.0.1:8801 a@h' })) {
+                $other = $good.Clone()
+                foreach ($k in $change.Keys) { $other[$k] = $change[$k] }
+                Test-ImpactTunnelIsOurs -Record $record -Identity $other | Should -BeFalse -Because "a different $($change.Keys) means another program"
+            }
+            Test-ImpactTunnelIsOurs -Record $record -Identity $null | Should -BeFalse
+        }
+    }
+
+    It 'Sorts the log of a tunnel that ended into the cases of spec 7.3' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Get-ImpactTunnelFailureKind -LogText 'alice@192.0.2.10: Permission denied (publickey).' | Should -BeExactly 'KeyNotEnrolled'
+            Get-ImpactTunnelFailureKind -LogText 'Host key verification failed.' | Should -BeExactly 'HostKeyChanged'
+            Get-ImpactTunnelFailureKind -LogText 'ssh: connect to host 192.0.2.10 port 22: Connection timed out' | Should -BeExactly 'NotConnected'
+            Get-ImpactTunnelFailureKind -LogText 'bind [127.0.0.1]:18787: Address already in use' | Should -BeExactly 'PcPortBusy'
+            Get-ImpactTunnelFailureKind -LogText 'channel 2: open failed: administratively prohibited: open failed' | Should -BeExactly 'ForwardRefused'
+            Get-ImpactTunnelFailureKind -LogText '' | Should -BeExactly 'Unknown'
+        }
+    }
+
+    It 'Reads the port ranges that Windows reserved from the netsh answer' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $lines = @('', 'Protocol tcp Port Exclusion Ranges', '', 'Start Port    End Port', '----------    --------', '     18780       18879', '     50000       50059     *', '', '* - Administered port exclusions.')
+            $r = @(Get-ImpactWindowsExcludedPortRanges -Lines $lines)
+            $r.Count | Should -Be 2
+            $r[0].Start | Should -Be 18780
+            $r[1].End | Should -Be 50059
+            Test-ImpactPcPortFree -Port 18787 -ExcludedRanges $r | Should -BeFalse
+        }
+    }
+
+    It 'Keeps the remembered PC port when it is free and says so when the port changes' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Mock Get-ImpactWindowsExcludedPortRanges { @() }
+            Mock Test-ImpactPcPortFree { $Port -ne 18790 -and $Port -ne 18787 }
+            $keep = Select-ImpactPcPort -PreferredPort 18792
+            $keep.Port | Should -Be 18792
+            $keep.Changed | Should -BeFalse
+            $moved = Select-ImpactPcPort -PreferredPort 18790
+            $moved.Port | Should -Be 18788
+            $moved.Changed | Should -BeTrue
+        }
+    }
+
+    It 'Writes and removes tunnel records under the lock, one per PC port' {
+        $before = $env:IMPACT_TUNNELS_FILE
+        $env:IMPACT_TUNNELS_FILE = Join-Path $TestDrive ('tunnels-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+        try {
+            InModuleScope 'IMPACT_Docker_GUI' {
+                $machine = [Environment]::MachineName
+                Update-ImpactTunnelRecords -Add @{ ComputerName = $machine; ProcessId = 1; PcPort = 18787 } | Should -BeTrue
+                Update-ImpactTunnelRecords -Add @{ ComputerName = $machine; ProcessId = 2; PcPort = 18788 } | Should -BeTrue
+                Update-ImpactTunnelRecords -RemovePcPort 18787 -Add @{ ComputerName = $machine; ProcessId = 3; PcPort = 18787 } | Should -BeTrue
+                $records = @(Get-ImpactTunnelRecords)
+                $records.Count | Should -Be 2
+                @($records | Where-Object { $_['PcPort'] -eq 18787 })[0]['ProcessId'] | Should -Be 3
+                Update-ImpactTunnelRecords -RemovePcPort 18788 | Out-Null
+                @(Get-ImpactTunnelRecords).Count | Should -Be 1
+            }
+        } finally {
+            $env:IMPACT_TUNNELS_FILE = $before
+        }
+    }
+}

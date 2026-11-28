@@ -76,6 +76,13 @@
 .PARAMETER Force
     Run although this is not a GitHub runner. Read the warning above first.
 
+.PARAMETER ServerOnly
+    Used by the CI job "tunnel-tests-windows": only the steps a to c (an SSH server with
+    a working key login), then the account, the key file and the port are written into
+    -EnvFile as IMPACT_TUNNEL_TEST_ACCOUNT, IMPACT_TUNNEL_TEST_KEY and
+    IMPACT_TUNNEL_TEST_SSH_PORT, and the probe ends without clean-up, so the server keeps
+    running for tests/Tunnel.Tests.ps1. Exit code 0 with a server, 1 without one.
+
 .EXAMPLE
     pwsh -File tests/Probes/Probe-WindowsTunnel.ps1 -OutputDirectory out
 #>
@@ -86,7 +93,14 @@ param(
     [ValidateSet('Auto', 'WindowsOpenSsh', 'GitSshd')]
     [string]$ServerMethod = 'Auto',
 
-    [switch]$Force
+    [switch]$Force,
+
+    # Only steps a, b and c: start an SSH server with a working key login, write where
+    # it is into EnvFile (lines NAME=value, as GitHub's GITHUB_ENV file expects) and end
+    # WITHOUT the clean-up, so the server keeps running for tests/Tunnel.Tests.ps1. The
+    # throw-away runner is deleted after the job anyway.
+    [switch]$ServerOnly,
+    [string]$EnvFile
 )
 
 # 'Continue' means: after an error, go on with the next command. A probe must
@@ -1792,6 +1806,21 @@ $Probe.SshFolderExisted = Test-Path -LiteralPath (Join-Path $HOME '.ssh')
 Write-ProbeLine 'IMPACT Docker GUI: Windows tunnel feasibility probe (temporary)'
 Write-ProbeLine ("started: {0:yyyy-MM-dd HH:mm:ss} UTC   output folder: {1}" -f (Get-Date).ToUniversalTime(), $Probe.OutputDirectory)
 Write-ProbeLine "server way: $ServerMethod"
+
+if ($ServerOnly) {
+    Invoke-ProbeStep -Step 'a'  -Action { Invoke-ProbeInventory }
+    Invoke-ProbeStep -Step 'bc' -Action { Start-ProbeServerWithLogin }
+    Write-ProbeSummary
+    if (-not $Probe.Server) { Write-Host 'No SSH server with a working key login.'; exit 1 }
+    $lines = @(
+        "IMPACT_TUNNEL_TEST_ACCOUNT=$($Probe.Server.User)",
+        "IMPACT_TUNNEL_TEST_KEY=$($Probe.KeyFile)",
+        "IMPACT_TUNNEL_TEST_SSH_PORT=$($Probe.Server.Port)"
+    )
+    if ($EnvFile) { Add-Content -LiteralPath $EnvFile -Value $lines -Encoding utf8 }
+    $lines | ForEach-Object { Write-Host $_ }
+    exit 0
+}
 
 # "finally" runs also when something unexpected ends the steps early, so the
 # clean-up and the summary always happen.

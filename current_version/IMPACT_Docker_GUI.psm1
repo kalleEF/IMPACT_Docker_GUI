@@ -4206,6 +4206,413 @@ function Show-ImpactKeyNotEnrolledDialog {
     $form.Dispose()
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  The SSH tunnel on the PC (spec 7.3 and 7.4)
+#  A hidden ssh.exe forwards a port on this PC (127.0.0.1 only) to the port of the
+#  person's container on the workstation (also 127.0.0.1 there). The browser opens
+#  http://127.0.0.1:<PC port>/ (or a .localhost name for it).
+#  The functions work on Windows and on Linux, so the real ssh flow can also be tested
+#  on a Linux machine; the Windows tunnel tests run the same functions with ssh.exe.
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Ports on the PC for REMOTE tunnels (spec 7.4).
+$script:ImpactTunnelPortMin = 18787
+$script:ImpactTunnelPortMax = 18799
+
+function Get-ImpactTunnelsPath {
+    <#
+    .SYNOPSIS
+        The file with the tunnel records: ~/.impact_gui/tunnels.json
+        (IMPACT_TUNNELS_FILE replaces the path, for the tests).
+    #>
+    if ($env:IMPACT_TUNNELS_FILE) { return $env:IMPACT_TUNNELS_FILE }
+    return (Join-Path (Join-Path $HOME '.impact_gui') 'tunnels.json')
+}
+
+function Get-ImpactSshExePath {
+    <#
+    .SYNOPSIS
+        The full path of the ssh program for the tunnel, found once per call: on Windows
+        the Windows OpenSSH folder first (System32\OpenSSH\ssh.exe), then the first ssh
+        on the PATH. $null when there is none.
+    #>
+    if ($IsWindows -and $env:SystemRoot) {
+        $windowsSsh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+        if (Test-Path -LiteralPath $windowsSsh) { return $windowsSsh }
+    }
+    $cmd = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Get-ImpactTunnelForwardText {
+    <#
+    .SYNOPSIS
+        The forward of a tunnel as ssh's -L argument: 127.0.0.1:<PC port>:127.0.0.1:<workstation port>.
+        It is also the text that identifies the tunnel in the command line of its process.
+    #>
+    param([int]$PcPort, [int]$WorkstationPort)
+    return "127.0.0.1:${PcPort}:127.0.0.1:$WorkstationPort"
+}
+
+function New-ImpactTunnelArgumentString {
+    <#
+    .SYNOPSIS
+        The ONE argument string for the tunnel's ssh process (spec 7.3).
+    .DESCRIPTION
+          -N -T                      no command and no terminal on the workstation
+          -F none                    no ssh configuration file of the person is read
+          ExitOnForwardFailure=yes   end when the forward cannot be set up
+          GatewayPorts=no            other computers cannot use the port on this PC
+          BatchMode=yes              never ask a question (a hidden process cannot answer)
+          IdentitiesOnly=yes         offer only the key given with -i
+          StrictHostKeyChecking=accept-new   trust the workstation's key on first contact
+          ConnectTimeout=10, ServerAliveInterval=15, ServerAliveCountMax=3
+                                     notice a dead connection after about 45 seconds
+          ForwardAgent=no, ForwardX11=no
+          -i "<key file>" -E "<log file>"   in double quotes: paths can hold spaces
+          -L <forward> <account>@<address>
+        -p <port> is added only for an SSH port other than 22 (the tests use one).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$KeyFile,
+        [Parameter(Mandatory)][string]$LogFile,
+        [Parameter(Mandatory)][int]$PcPort,
+        [Parameter(Mandatory)][int]$WorkstationPort,
+        [Parameter(Mandatory)][string]$Account,
+        [Parameter(Mandatory)][string]$Address,
+        [int]$SshPort = 22
+    )
+    $parts = @('-N', '-T', '-F none',
+        '-o ExitOnForwardFailure=yes -o GatewayPorts=no -o BatchMode=yes -o IdentitiesOnly=yes',
+        '-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10',
+        '-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ForwardAgent=no -o ForwardX11=no',
+        ('-i "{0}"' -f $KeyFile), ('-E "{0}"' -f $LogFile))
+    if ($SshPort -ne 22) { $parts += "-p $SshPort" }
+    $parts += '-L ' + (Get-ImpactTunnelForwardText -PcPort $PcPort -WorkstationPort $WorkstationPort)
+    $parts += "$Account@$Address"
+    return ($parts -join ' ')
+}
+
+function Get-ImpactProcessIdentity {
+    <#
+    .SYNOPSIS
+        What identifies a running process: computer name, process number, start time
+        (UTC, ISO 8601), program path and command line. $null when the process does not run.
+    .DESCRIPTION
+        Windows: Get-Process and the CIM class Win32_Process (command line and path).
+        Linux: Get-Process and /proc/<number>/cmdline and /proc/<number>/exe.
+    #>
+    param([int]$ProcessId)
+    $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { return $null }
+    $start = $null
+    try { $start = $process.StartTime.ToUniversalTime().ToString('o') } catch { $start = $null }
+    $path = $null; $commandLine = $null
+    if ($IsWindows) {
+        $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
+        if ($cim) { $path = $cim.ExecutablePath; $commandLine = $cim.CommandLine }
+    } else {
+        try { $path = [System.IO.File]::ResolveLinkTarget("/proc/$ProcessId/exe", $true).FullName } catch { $path = $null }
+        try { $commandLine = ([System.IO.File]::ReadAllText("/proc/$ProcessId/cmdline")).Replace([char]0, ' ').Trim() } catch { $commandLine = $null }
+    }
+    return @{ ComputerName = [Environment]::MachineName; ProcessId = $ProcessId; StartTimeUtc = $start; Path = $path; CommandLine = $commandLine }
+}
+
+function Test-ImpactTunnelIsOurs {
+    <#
+    .SYNOPSIS
+        $true only when a running process is the tunnel of a record (spec 7.3): computer
+        name, process number, start time, program path and the forward text in its
+        command line all match. Only such a process is ever ended.
+    .PARAMETER Record
+        A tunnel record (hashtable).
+    .PARAMETER Identity
+        The result of Get-ImpactProcessIdentity for the record's process number.
+    #>
+    param([hashtable]$Record, [hashtable]$Identity)
+    if (-not $Record -or -not $Identity) { return $false }
+    $ignoreCase = [System.StringComparison]::OrdinalIgnoreCase
+    $pathCompare = if ($IsWindows) { $ignoreCase } else { [System.StringComparison]::Ordinal }
+    if (-not [string]::Equals([string]$Record['ComputerName'], [string]$Identity['ComputerName'], $ignoreCase)) { return $false }
+    if ([int]$Record['ProcessId'] -ne [int]$Identity['ProcessId']) { return $false }
+    if (-not $Record['StartTimeUtc'] -or -not [string]::Equals([string]$Record['StartTimeUtc'], [string]$Identity['StartTimeUtc'], [System.StringComparison]::Ordinal)) { return $false }
+    if (-not $Record['SshPath'] -or -not [string]::Equals([string]$Record['SshPath'], [string]$Identity['Path'], $pathCompare)) { return $false }
+    $forward = Get-ImpactTunnelForwardText -PcPort ([int]$Record['PcPort']) -WorkstationPort ([int]$Record['WorkstationPort'])
+    return ([string]$Identity['CommandLine']).Contains("-L $forward")
+}
+
+function Get-ImpactTunnelRecords {
+    <#
+    .SYNOPSIS
+        The tunnel records of tunnels.json (a list of hashtables; empty when there is none).
+    #>
+    $data = $null
+    try { $data = Read-ImpactJsonFile -Path (Get-ImpactTunnelsPath) } catch { $data = $null }
+    if (-not $data -or $data['NewerFormat'] -or -not $data['Tunnels']) { return @() }
+    return @($data['Tunnels'] | Where-Object { $_ -is [hashtable] })
+}
+
+function Update-ImpactTunnelRecords {
+    <#
+    .SYNOPSIS
+        Changes tunnels.json under its lock: removes the record of PcPort (when given)
+        and adds Add (when given). Returns $true when the file was written.
+    #>
+    param([int]$RemovePcPort = 0, [hashtable]$Add)
+    $tunnelsFile = Get-ImpactTunnelsPath
+    $portToRemove = $RemovePcPort
+    $recordToAdd = $Add
+    try {
+        return [bool](Invoke-WithImpactFileLock -Path $tunnelsFile -Action {
+            $data = Read-ImpactJsonFile -Path $tunnelsFile
+            if ($data -and $data['NewerFormat']) {
+                Write-Log "The file $tunnelsFile belongs to a newer version of IMPACT; it is not changed." 'Warn'
+                return $false
+            }
+            $list = @()
+            if ($data -and $data['Tunnels']) { $list = @($data['Tunnels'] | Where-Object { $_ -is [hashtable] }) }
+            $machine = [Environment]::MachineName
+            if ($portToRemove) { $list = @($list | Where-Object { -not ([int]$_['PcPort'] -eq $portToRemove -and [string]::Equals([string]$_['ComputerName'], $machine, [System.StringComparison]::OrdinalIgnoreCase)) }) }
+            if ($recordToAdd) { $list += , $recordToAdd }
+            Write-ImpactJsonFile -Path $tunnelsFile -Data @{ Tunnels = @($list) }
+            return $true
+        })
+    } catch {
+        Write-Log "The file $tunnelsFile could not be written: $($_.Exception.Message)" 'Warn'
+        return $false
+    }
+}
+
+function Get-ImpactWindowsExcludedPortRanges {
+    <#
+    .SYNOPSIS
+        The TCP port ranges that Windows has reserved ('netsh interface ipv4 show
+        excludedportrange protocol=tcp'); a port in them cannot be opened. Empty on other
+        systems or when netsh gives no answer. Each range is @{ Start; End }.
+    .PARAMETER Lines
+        The output of netsh (for the tests); without it, netsh is asked.
+    #>
+    param([string[]]$Lines)
+    if (-not $PSBoundParameters.ContainsKey('Lines')) {
+        if (-not $IsWindows) { return @() }
+        try { $Lines = @(& netsh interface ipv4 show excludedportrange protocol=tcp 2>$null) } catch { return @() }
+    }
+    $ranges = @()
+    foreach ($line in @($Lines)) {
+        # A range line holds two numbers, sometimes followed by '*' (an administrator's range).
+        if ("$line" -match '^\s*(\d{1,5})\s+(\d{1,5})\s*\*?\s*$') { $ranges += @{ Start = [int]$Matches[1]; End = [int]$Matches[2] } }
+    }
+    return $ranges
+}
+
+function Test-ImpactPcPortFree {
+    <#
+    .SYNOPSIS
+        $true when no program listens on the TCP port on any address of this PC and the
+        port is not in a range that Windows has reserved (spec 7.4).
+    .PARAMETER ExcludedRanges
+        The reserved ranges (Get-ImpactWindowsExcludedPortRanges); asked when not given.
+    #>
+    param([int]$Port, [object[]]$ExcludedRanges)
+    if (-not $PSBoundParameters.ContainsKey('ExcludedRanges')) { $ExcludedRanges = @(Get-ImpactWindowsExcludedPortRanges) }
+    foreach ($range in @($ExcludedRanges)) { if ($Port -ge $range.Start -and $Port -le $range.End) { return $false } }
+    try {
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        foreach ($endpoint in $listeners) { if ($endpoint.Port -eq $Port) { return $false } }
+    } catch {
+        Write-Log "The list of listening ports could not be read: $($_.Exception.Message)" 'Debug'
+    }
+    return $true
+}
+
+function Select-ImpactPcPort {
+    <#
+    .SYNOPSIS
+        The port on the PC for a tunnel: the remembered port when it is free, else the
+        first free one from 18787 to 18799, else one that the system assigns (spec 7.4).
+    .DESCRIPTION
+        Returns a hashtable: Port, and Changed ($true when it differs from the preferred
+        port, so the GUI can tell the person that the address changed).
+    #>
+    param([int]$PreferredPort = 0)
+    $ranges = @(Get-ImpactWindowsExcludedPortRanges)
+    if ($PreferredPort -gt 0 -and (Test-ImpactPcPortFree -Port $PreferredPort -ExcludedRanges $ranges)) {
+        return @{ Port = $PreferredPort; Changed = $false }
+    }
+    for ($p = $script:ImpactTunnelPortMin; $p -le $script:ImpactTunnelPortMax; $p++) {
+        if (Test-ImpactPcPortFree -Port $p -ExcludedRanges $ranges) { return @{ Port = $p; Changed = ($PreferredPort -gt 0) } }
+    }
+    # The whole range is in use: the system gives a free port (bind to port 0).
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    try { $listener.Start(); $free = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port } finally { $listener.Stop() }
+    return @{ Port = $free; Changed = $true }
+}
+
+function Get-ImpactPortListenerProcessIds {
+    <#
+    .SYNOPSIS
+        The process numbers that listen on the TCP port (Windows: Get-NetTCPConnection).
+        $null where the system cannot tell (then the caller cannot confirm the owner).
+    #>
+    param([int]$Port)
+    if (-not $IsWindows) { return $null }
+    try { return @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop | ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique) }
+    catch { return @() }
+}
+
+function Test-ImpactRStudioAnswer {
+    <#
+    .SYNOPSIS
+        $true when RStudio answers through the tunnel: GET http://127.0.0.1:<port>/ without
+        a proxy, without following redirects, within TimeoutSeconds; a status from 200 to
+        399 counts (spec 7.3).
+    #>
+    param([int]$Port, [int]$TimeoutSeconds = 3)
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    try {
+        $response = $client.GetAsync("http://127.0.0.1:$Port/").GetAwaiter().GetResult()
+        $code = [int]$response.StatusCode
+        $response.Dispose()
+        return ($code -ge 200 -and $code -le 399)
+    } catch {
+        return $false
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Wait-ImpactTunnelReady {
+    <#
+    .SYNOPSIS
+        Asks every second whether RStudio answers through the tunnel, at most MaxSeconds;
+        ends at once when the tunnel process has ended. Returns 'Ready', 'ProcessEnded'
+        or 'TimedOut'.
+    #>
+    param([int]$PcPort, [int]$ProcessId, [int]$MaxSeconds = 90)
+    $deadline = [DateTime]::UtcNow.AddSeconds($MaxSeconds)
+    while ($true) {
+        if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) { return 'ProcessEnded' }
+        if (Test-ImpactRStudioAnswer -Port $PcPort) { return 'Ready' }
+        if ([DateTime]::UtcNow -ge $deadline) { return 'TimedOut' }
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Get-ImpactTunnelFailureKind {
+    <#
+    .SYNOPSIS
+        Sorts the log text of a tunnel that ended into the cases of spec 7.3:
+        KeyNotEnrolled, HostKeyChanged, NotConnected, PcPortBusy, ForwardRefused or Unknown.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText)
+    $t = [string]$LogText
+    if ($t -match 'Permission denied \(publickey') { return 'KeyNotEnrolled' }
+    if ($t -match 'REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|Host key for .* has changed') { return 'HostKeyChanged' }
+    if ($t -match '(?i)bind \[?127\.0\.0\.1\]?:\d+: (Address already in use|Permission denied)|cannot listen to port|Could not request local forwarding') { return 'PcPortBusy' }
+    if ($t -match '(?i)administratively prohibited|open failed|remote port forwarding failed|forwarding.*refused') { return 'ForwardRefused' }
+    if ($t -match '(?i)timed out|No route to host|Could not resolve hostname|Name or service not known|Network is unreachable|Connection refused') { return 'NotConnected' }
+    return 'Unknown'
+}
+
+function Start-ImpactTunnel {
+    <#
+    .SYNOPSIS
+        Starts the tunnel as a hidden, separate ssh process and writes its record to
+        tunnels.json (spec 7.3). Returns a hashtable: Process, Record.
+    .DESCRIPTION
+        Test the PC port BEFORE (Select-ImpactPcPort): on Windows a second ssh.exe on a
+        taken port does not end by itself, despite ExitOnForwardFailure (probe of package
+        0). The log file lies under ~/.impact_gui/tunnel-logs unless one is given.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$KeyFile,
+        [Parameter(Mandatory)][int]$PcPort,
+        [Parameter(Mandatory)][int]$WorkstationPort,
+        [Parameter(Mandatory)][string]$Account,
+        [Parameter(Mandatory)][string]$Address,
+        [int]$SshPort = 22,
+        [string]$ContainerId,
+        [string]$ContainerName,
+        [string]$LogFile,
+        [string]$SshExe
+    )
+    if (-not $SshExe) { $SshExe = Get-ImpactSshExePath }
+    if (-not $SshExe) { throw 'No ssh program was found on this PC (Windows OpenSSH client).' }
+    if (-not $LogFile) {
+        $logDir = Join-Path (Split-Path -Parent (Get-ImpactTunnelsPath)) 'tunnel-logs'
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+        $LogFile = Join-Path $logDir ("tunnel-{0}-{1}.log" -f $PcPort, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))
+    }
+    $argumentString = New-ImpactTunnelArgumentString -KeyFile $KeyFile -LogFile $LogFile -PcPort $PcPort -WorkstationPort $WorkstationPort -Account $Account -Address $Address -SshPort $SshPort
+    Write-Log "Starting the tunnel: $SshExe $argumentString" 'Info'
+    $startArgs = @{ FilePath = $SshExe; ArgumentList = $argumentString; PassThru = $true; ErrorAction = 'Stop' }
+    if ($IsWindows) { $startArgs['WindowStyle'] = 'Hidden' }
+    $process = Start-Process @startArgs
+    $identity = $null
+    for ($i = 0; $i -lt 20 -and -not $identity; $i++) {
+        $identity = Get-ImpactProcessIdentity -ProcessId $process.Id
+        if (-not $identity -or -not $identity.CommandLine) { $identity = $null; Start-Sleep -Milliseconds 100 }
+    }
+    $record = @{
+        ComputerName = [Environment]::MachineName; ProcessId = $process.Id
+        StartTimeUtc = if ($identity) { $identity.StartTimeUtc } else { $null }
+        SshPath = if ($identity -and $identity.Path) { $identity.Path } else { $SshExe }
+        PcPort = $PcPort; Address = $Address; Account = $Account; WorkstationPort = $WorkstationPort
+        ContainerId = $ContainerId; ContainerName = $ContainerName; LogFile = $LogFile
+        StartedUtc = [DateTime]::UtcNow.ToString('o')
+    }
+    [void](Update-ImpactTunnelRecords -RemovePcPort $PcPort -Add $record)
+    return @{ Process = $process; Record = $record }
+}
+
+function Stop-ImpactTunnel {
+    <#
+    .SYNOPSIS
+        Ends the tunnel of a record, but only when its process is still that tunnel
+        (Test-ImpactTunnelIsOurs); removes the record in every case. Returns 'Stopped',
+        'NotRunning' or 'LeftAlone' (the process number now belongs to another program).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Record)
+    $identity = Get-ImpactProcessIdentity -ProcessId ([int]$Record['ProcessId'])
+    $result = 'NotRunning'
+    if ($identity) {
+        if (Test-ImpactTunnelIsOurs -Record $Record -Identity $identity) {
+            Stop-Process -Id ([int]$Record['ProcessId']) -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 50 -and (Get-Process -Id ([int]$Record['ProcessId']) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+            $result = 'Stopped'
+        } else {
+            Write-Log "The process $($Record['ProcessId']) is no longer the tunnel of port $($Record['PcPort']); it is left alone." 'Warn'
+            $result = 'LeftAlone'
+        }
+    }
+    [void](Update-ImpactTunnelRecords -RemovePcPort ([int]$Record['PcPort']))
+    return $result
+}
+
+function Restart-ImpactTunnel {
+    <#
+    .SYNOPSIS
+        Reconnect (spec 7.3): ends the checked old tunnel, waits until its PC port is free
+        (at most 10 seconds) and starts a new tunnel on the same port, so the address and
+        bookmarks stay valid. Returns the result of Start-ImpactTunnel, or $null when the
+        port did not become free.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Record, [Parameter(Mandatory)][string]$KeyFile, [int]$SshPort = 22, [string]$SshExe)
+    [void](Stop-ImpactTunnel -Record $Record)
+    $port = [int]$Record['PcPort']
+    for ($i = 0; $i -lt 100 -and -not (Test-ImpactPcPortFree -Port $port); $i++) { Start-Sleep -Milliseconds 100 }
+    if (-not (Test-ImpactPcPortFree -Port $port)) {
+        Write-Log "The PC port $port did not become free; the tunnel is not restarted on it." 'Warn'
+        return $null
+    }
+    return Start-ImpactTunnel -KeyFile $KeyFile -PcPort $port -WorkstationPort ([int]$Record['WorkstationPort']) -Account $Record['Account'] -Address $Record['Address'] -SshPort $SshPort -ContainerId $Record['ContainerId'] -ContainerName $Record['ContainerName'] -SshExe $SshExe
+}
+
 function Get-ImpactWorkstationPrefill {
     <#
     .SYNOPSIS

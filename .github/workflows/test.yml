@@ -141,6 +141,56 @@ jobs:
           path: tests/TestResults-Unit.xml
 
   # ─────────────────────────────────────────────────────────────────────────
+  #  Tunnel tests - Windows (the SSH tunnel of the GUI with the real ssh.exe)
+  #  The runner is its own "workstation": the Windows OpenSSH server is set up
+  #  with a key login (tests/Probes/Probe-WindowsTunnel.ps1 -ServerOnly), and
+  #  tests/Tunnel.Tests.ps1 starts, checks, reconnects and ends real tunnels
+  #  to a stand-in for RStudio. IMPACT_TUNNEL_TEST_REQUIRE=1: a missing server
+  #  fails the job instead of skipping the tests.
+  # ─────────────────────────────────────────────────────────────────────────
+  tunnel-tests-windows:
+    name: Tunnel Tests (Windows)
+    runs-on: windows-latest
+    needs: [unit-tests]
+    timeout-minutes: 45
+    env:
+      IMPACT_TUNNEL_TEST_REQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up an SSH server with a key login on the runner
+        shell: pwsh
+        # Installing the Windows OpenSSH Server can take several minutes.
+        timeout-minutes: 30
+        run: |
+          ./tests/Probes/Probe-WindowsTunnel.ps1 -ServerOnly -EnvFile $env:GITHUB_ENV -OutputDirectory ./tests/artifacts/probes/windows-tunnel
+
+      - name: Install Pester
+        shell: pwsh
+        run: |
+          Install-Module Pester -Force -Scope CurrentUser -RequiredVersion $env:PESTER_VERSION -SkipPublisherCheck
+
+      - name: Run Tunnel Tests
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          $config = New-PesterConfiguration
+          $config.Run.Path = './tests/Tunnel.Tests.ps1'
+          $config.Filter.Tag = @('Tunnel')
+          $config.Output.Verbosity = 'Detailed'
+          $config.Run.Exit = $true
+          Invoke-Pester -Configuration $config
+
+      - name: Upload the server set-up output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-tests-windows
+          path: tests/artifacts/probes/windows-tunnel/
+          if-no-files-found: ignore
+
+  # ─────────────────────────────────────────────────────────────────────────
   #  Integration tests - Windows (needs WinForms, mocked Docker/SSH)
   # ─────────────────────────────────────────────────────────────────────────
   integration-tests:
