@@ -3778,6 +3778,332 @@ function Save-ImpactSettings {
     }
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  The site settings file of the workstation: /etc/impact/impact.conf (spec 6.2)
+#  The GUI reads it by EXACTLY the rules of the workstation commands
+#  (workstation/lib/impact-settings.sh: impact_kv_parse, impact_conf_check_value,
+#  impact_conf_validate). Both readers are tested with the same cases in
+#  tests/workstation/vectors/. The file is only read as text, never executed.
+# ══════════════════════════════════════════════════════════════════════════════
+
+# The keys of the site settings file, and the keys that may be missing.
+$script:ImpactSiteSettingKeys = @(
+    'IMPACT_CONF_VERSION', 'MIN_GUI_VERSION', 'ACCESS_MODE', 'REPO_BASE', 'MODEL_DIR',
+    'SHARED_GROUP', 'SHARED_ROOTS', 'MIN_FREE_GB', 'PORT_MIN', 'PORT_MAX',
+    'KNOWN_DIRECT_CONTAINERS', 'ADMIN_CONTACT', 'DEPUTY_CONTACT'
+)
+$script:ImpactSiteSettingOptionalKeys = @('KNOWN_DIRECT_CONTAINERS', 'DEPUTY_CONTACT')
+
+function ConvertFrom-ImpactKeyValueBytes {
+    <#
+    .SYNOPSIS
+        Reads the bytes of a KEY=value file (rules of impact_kv_parse).
+    .DESCRIPTION
+        Rules, the same as on the workstation:
+          - UTF-8 text; a byte order mark at the very start is skipped. A zero byte or
+            bytes that are no valid UTF-8 refuse the whole file.
+          - A line ends with LF or CR LF; any other carriage return is an error.
+          - Blanks are space and tab only (a form feed or a non-breaking space is an
+            ordinary character).
+          - Empty lines, lines of blanks and lines whose first character after blanks
+            is '#' are skipped.
+          - Every other line is KEY=value: KEY matches ^[A-Z][A-Z0-9_]*$, blanks around
+            key and value are removed, the value is everything after the first '='
+            (no quotes, no escapes, no variables, no comment at the end).
+          - A key that appears twice is an error.
+        Returns a hashtable: Values (an ordered dictionary, keys in file order) and
+        Errors (a list of texts; empty when the file follows the rules).
+    .PARAMETER Bytes
+        The content of the file.
+    #>
+    param([AllowEmptyCollection()][byte[]]$Bytes = @())
+    $values = [ordered]@{}
+    $errors = [System.Collections.Generic.List[string]]::new()
+    if ($Bytes -contains 0) {
+        $errors.Add('The file contains a zero byte (NUL). The format allows plain text only: save the file again as UTF-8 text.')
+        return @{ Values = $values; Errors = @($errors) }
+    }
+    try {
+        # The second argument makes the decoder throw on bytes that are no valid UTF-8.
+        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($Bytes)
+    } catch {
+        $errors.Add('The file is no valid UTF-8 text. Save it again with the encoding UTF-8.')
+        return @{ Values = $values; Errors = @($errors) }
+    }
+    # The byte order mark (U+FEFF) is skipped at the very start only. Every comparison in
+    # this reader looks at single characters (ordinal): .NET's StartsWith(string) and
+    # PowerShell's -eq compare by language rules, which ignore invisible characters such
+    # as U+FEFF or U+200B, so they would say yes where the workstation says no.
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    $blanks = [char[]]@([char]' ', [char]"`t")
+    $lines = $text.Split([char]"`n")
+    # A file that ends with a line feed has no line after it (bash 'read' sees none).
+    $count = $lines.Count
+    if ($count -gt 0 -and $lines[$count - 1] -eq '') { $count-- }
+    for ($i = 0; $i -lt $count; $i++) {
+        $number = $i + 1
+        $line = $lines[$i]
+        if ($line.Length -gt 0 -and $line[$line.Length - 1] -eq [char]13) { $line = $line.Substring(0, $line.Length - 1) }
+        if ($line.IndexOf([char]13) -ge 0) {
+            $errors.Add("Line $number contains a carriage return (CR) inside the line. A line must end with LF or with CR LF.")
+            continue
+        }
+        $line = $line.Trim($blanks)
+        if ($line.Length -eq 0 -or $line[0] -eq [char]'#') { continue }
+        $equals = $line.IndexOf('=')
+        if ($equals -lt 0) {
+            $errors.Add("Line $number is neither a comment nor KEY=value.")
+            continue
+        }
+        $key = $line.Substring(0, $equals).Trim($blanks)
+        $value = $line.Substring($equals + 1).Trim($blanks)
+        # -cmatch: case-sensitive; \z: the very end (in .NET, $ also matches before a final line feed).
+        if ($key -cnotmatch '^[A-Z][A-Z0-9_]*\z') {
+            $errors.Add("Line ${number}: the key is no valid key (upper-case letters, digits and _).")
+            continue
+        }
+        if ($values.Contains($key)) {
+            $errors.Add("Line ${number}: the key $key appears a second time.")
+            continue
+        }
+        $values[$key] = $value
+    }
+    return @{ Values = $values; Errors = @($errors) }
+}
+
+function Test-ImpactAbsolutePath {
+    <#
+    .SYNOPSIS
+        An absolute path of letters, digits and . _ / - only, at most 255 characters,
+        without '/' at the end, without '//', '.' or '..' parts (impact_valid_abs_path).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    if ($Path -cnotmatch '^/[A-Za-z0-9._/-]+\z') { return $false }
+    if ($Path.Length -gt 255) { return $false }
+    if ($Path[$Path.Length - 1] -eq [char]'/' -or $Path.Contains('//')) { return $false }
+    $withSlash = "$Path/"
+    return -not ($withSlash.Contains('/./') -or $withSlash.Contains('/../'))
+}
+
+function Test-ImpactPathIsBelow {
+    <#
+    .SYNOPSIS
+        $true when Child lies inside Parent (impact_path_is_below of the workstation).
+    #>
+    param([string]$Child, [string]$Parent)
+    if (-not ($Child.StartsWith('/', [System.StringComparison]::Ordinal) -and $Parent.StartsWith('/', [System.StringComparison]::Ordinal))) { return $false }
+    foreach ($p in @($Child, $Parent)) {
+        if ("$p/".Contains('/./') -or "$p/".Contains('/../') -or $p.Contains('//')) { return $false }
+    }
+    if ($Parent -eq '/') { return ($Child -ne '/') }
+    $Parent = $Parent.TrimEnd('/')
+    return $Child.StartsWith("$Parent/", [System.StringComparison]::Ordinal)
+}
+
+function Test-ImpactContactText {
+    <#
+    .SYNOPSIS
+        A name for "contact the administrator" messages (impact_valid_contact): 1 to 80
+        characters (Unicode code points), no control characters, no invisible format
+        characters (zero-width and direction marks, soft hyphen, byte order mark, tags),
+        and no space of any kind at the start or the end.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    $codes = @()
+    foreach ($rune in $Text.EnumerateRunes()) { $codes += $rune.Value }
+    # A lone half of a surrogate pair is no character; EnumerateRunes gives U+FFFD for it.
+    if ($Text.Contains([string][char]0xFFFD) -eq $false -and ($codes -contains 0xFFFD)) { return $false }
+    if ($codes.Count -gt 80) { return $false }
+    foreach ($c in $codes) {
+        if ($c -le 0x1F -or ($c -ge 0x7F -and $c -le 0x9F) -or $c -eq 0x2028 -or $c -eq 0x2029 -or
+            $c -eq 0xFFFE -or $c -eq 0xFFFF -or $c -eq 0xAD -or ($c -ge 0x600 -and $c -le 0x605) -or
+            $c -eq 0x61C -or $c -eq 0x6DD -or $c -eq 0x70F -or $c -eq 0x890 -or $c -eq 0x891 -or
+            $c -eq 0x8E2 -or $c -eq 0x180E -or ($c -ge 0x200B -and $c -le 0x200F) -or
+            ($c -ge 0x202A -and $c -le 0x202E) -or ($c -ge 0x2060 -and $c -le 0x2064) -or
+            ($c -ge 0x2066 -and $c -le 0x206F) -or $c -eq 0xFEFF -or ($c -ge 0xFFF9 -and $c -le 0xFFFB) -or
+            $c -eq 0x110BD -or $c -eq 0x110CD -or ($c -ge 0x13430 -and $c -le 0x1343F) -or
+            ($c -ge 0x1BCA0 -and $c -le 0x1BCA3) -or ($c -ge 0x1D173 -and $c -le 0x1D17A) -or
+            $c -eq 0xE0001 -or ($c -ge 0xE0020 -and $c -le 0xE007F)) {
+            return $false
+        }
+    }
+    $isSpace = {
+        param($c)
+        $c -eq 0x20 -or $c -eq 0xA0 -or $c -eq 0x1680 -or ($c -ge 0x2000 -and $c -le 0x200A) -or
+        $c -eq 0x202F -or $c -eq 0x205F -or $c -eq 0x3000
+    }
+    if ((& $isSpace $codes[0]) -or (& $isSpace $codes[-1])) { return $false }
+    return $true
+}
+
+function Test-ImpactSiteSettingValue {
+    <#
+    .SYNOPSIS
+        Checks one value of the site settings file (rules of impact_conf_check_value).
+    .DESCRIPTION
+        Returns a hashtable: Ok ($true or $false) and Reason (the text of the workstation
+        commands for a refused value; empty when the value is fine).
+    .PARAMETER Key
+        One of the keys of the site settings file.
+    .PARAMETER Value
+        The value as the line reader returns it (without blanks at both ends).
+    #>
+    param([string]$Key, [AllowNull()][AllowEmptyString()][string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    # Ordinal comparison of two texts (see ConvertFrom-ImpactKeyValueBytes for why).
+    $same = { param($a, $b) [string]::Equals($a, $b, [System.StringComparison]::Ordinal) }
+    $part = '(0|[1-9][0-9]{0,4})'
+    $wholeNumber = {
+        param($text, $low, $high)
+        if ($text -cnotmatch '^(0|[1-9][0-9]{0,8})\z') { return $false }
+        $n = [long]$text
+        return ($n -ge $low -and $n -le $high)
+    }
+    switch -CaseSensitive ($Key) {
+        'IMPACT_CONF_VERSION' {
+            if (& $same $Value '1') { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'this version of the GUI understands format version 1 only' }
+        }
+        'MIN_GUI_VERSION' {
+            if ($Value -cmatch "^$part\.$part\.$part\z") { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected three numbers with dots, for example 2.1.0, each with one to five digits and without a leading zero' }
+        }
+        'ACCESS_MODE' {
+            if ((& $same $Value 'tunnel') -or (& $same $Value 'direct')) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected tunnel or direct' }
+        }
+        'REPO_BASE' {
+            $ok = $Value -cmatch '^[A-Za-z0-9._/%-]+\z'
+            if ($ok -and $Value.Contains('%h')) {
+                $ok = ((& $same $Value '%h') -or $Value.StartsWith('%h/', [System.StringComparison]::Ordinal)) -and -not $Value.Substring(2).Contains('%h')
+            }
+            if ($ok) { $ok = -not $Value.Replace('%h', '').Replace('%u', '').Contains('%') }
+            if ($ok) { $ok = Test-ImpactAbsolutePath -Path $Value.Replace('%h', '/home/example').Replace('%u', 'example') }
+            if ($ok) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected a path that is absolute after replacing %h (home folder) and %u (account name), made of letters, digits and . _ / - only, with %h at most once and only at the start, followed by / or the end, for example %h/Repositories' }
+        }
+        'MODEL_DIR' {
+            if (Test-ImpactAbsolutePath -Path $Value) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected an absolute path made of letters, digits and . _ / - only, without .. and without / at the end' }
+        }
+        'SHARED_GROUP' {
+            if ($Value -cmatch '^[a-z][-a-z0-9_]{0,31}\z') { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected a group name: a lower-case letter, then up to 31 lower-case letters, digits, - or _' }
+        }
+        'SHARED_ROOTS' {
+            $general = 'expected one or more absolute paths separated by commas, without spaces, each made of letters, digits and . _ / - only'
+            if ($Value.Length -eq 0) { return @{ Ok = $false; Reason = $general } }
+            # Split at every comma; an empty part (for example after a final comma) is refused below.
+            $entries = $Value.Split(',')
+            foreach ($entry in $entries) {
+                if (-not (Test-ImpactAbsolutePath -Path $entry)) { return @{ Ok = $false; Reason = $general } }
+            }
+            foreach ($entry in $entries) {
+                $same = 0
+                foreach ($other in $entries) {
+                    if ($entry -ceq $other) { $same++ }
+                    elseif (Test-ImpactPathIsBelow -Child $entry -Parent $other) {
+                        return @{ Ok = $false; Reason = "the storage root $entry lies inside the storage root $other; give separate folders" }
+                    }
+                }
+                if ($same -gt 1) { return @{ Ok = $false; Reason = "the storage root $entry is listed twice" } }
+                if (@('/media', '/mnt', '/opt', '/srv', '/lost+found') -ccontains $entry) {
+                    return @{ Ok = $false; Reason = "the storage root $entry is a top folder of the system; give a folder on a storage disk, for example /mnt/disk_a/shared" }
+                }
+                foreach ($folder in @('/bin', '/boot', '/dev', '/etc', '/home', '/lib', '/lib32', '/lib64', '/libx32', '/proc', '/root', '/run', '/sbin', '/snap', '/sys', '/tmp', '/usr', '/var', '/opt/impact')) {
+                    if ($entry -ceq $folder -or (Test-ImpactPathIsBelow -Child $entry -Parent $folder)) {
+                        return @{ Ok = $false; Reason = "the storage root $entry is the system or home folder $folder or lies inside it; give a folder on a storage disk, for example /mnt/disk_a/shared" }
+                    }
+                }
+            }
+            return @{ Ok = $true; Reason = '' }
+        }
+        'MIN_FREE_GB' {
+            if (& $wholeNumber $Value 0 100000) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected a whole number from 0 to 100000' }
+        }
+        { $_ -ceq 'PORT_MIN' -or $_ -ceq 'PORT_MAX' } {
+            if (& $wholeNumber $Value 1024 65535) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected a port number from 1024 to 65535' }
+        }
+        'KNOWN_DIRECT_CONTAINERS' {
+            if ($Value.Length -eq 0) { return @{ Ok = $true; Reason = '' } }
+            foreach ($entry in $Value.Split(',')) {
+                if ($entry -cnotmatch '^[A-Za-z0-9_.*?-]{1,128}\z' -or $entry -cnotmatch '[A-Za-z0-9_.-]') {
+                    return @{ Ok = $false; Reason = 'expected nothing, or container name patterns separated by commas, made of letters, digits and _ . - * ? only, each with at least one letter, digit or _ . - (a pattern of wildcards only would accept every container)' }
+                }
+            }
+            return @{ Ok = $true; Reason = '' }
+        }
+        'ADMIN_CONTACT' {
+            if (Test-ImpactContactText -Text $Value) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected a text of 1 to 80 characters with at least one visible character, without control characters, without invisible format characters (zero-width or direction marks) and without a space at the start or the end' }
+        }
+        'DEPUTY_CONTACT' {
+            if ($Value.Length -eq 0 -or (Test-ImpactContactText -Text $Value)) { return @{ Ok = $true; Reason = '' } }
+            return @{ Ok = $false; Reason = 'expected nothing, or a text of at most 80 characters with at least one visible character, without control characters, without invisible format characters (zero-width or direction marks) and without a space at the start or the end' }
+        }
+    }
+    return @{ Ok = $false; Reason = 'unknown key' }
+}
+
+function ConvertFrom-ImpactSiteSettings {
+    <#
+    .SYNOPSIS
+        Reads the site settings file of the workstation from its bytes (rules of
+        impact_conf_parse_file and impact_conf_validate).
+    .DESCRIPTION
+        Returns a hashtable:
+          Settings  every known key with its value ('' for a missing optional key);
+                    $null when the file breaks a rule
+          Errors    texts for every broken rule (line rules, a missing required key, a
+                    refused value, MODEL_DIR inside a storage root, the port range)
+          Warnings  texts for unknown keys (they are ignored, as on the workstation)
+    .PARAMETER Bytes
+        The content of /etc/impact/impact.conf.
+    #>
+    param([AllowEmptyCollection()][byte[]]$Bytes = @())
+    $parsed = ConvertFrom-ImpactKeyValueBytes -Bytes $Bytes
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    if ($parsed.Errors.Count -gt 0) {
+        return @{ Settings = $null; Errors = @($parsed.Errors); Warnings = @() }
+    }
+    $values = @{}
+    foreach ($key in $parsed.Values.Keys) {
+        if ($script:ImpactSiteSettingKeys -ccontains $key) { $values[$key] = $parsed.Values[$key] }
+        else { $warnings.Add("The key $key is unknown and is ignored.") }
+    }
+    foreach ($key in $script:ImpactSiteSettingKeys) {
+        if (-not $values.ContainsKey($key)) {
+            if ($script:ImpactSiteSettingOptionalKeys -cnotcontains $key) { $errors.Add("The required key $key is missing.") }
+            continue
+        }
+        $check = Test-ImpactSiteSettingValue -Key $key -Value $values[$key]
+        if (-not $check.Ok) { $errors.Add("$key has the value '$($values[$key])': $($check.Reason).") }
+    }
+    if ($values.ContainsKey('MODEL_DIR') -and $values.ContainsKey('SHARED_ROOTS') -and
+        (Test-ImpactAbsolutePath -Path $values['MODEL_DIR']) -and (Test-ImpactSiteSettingValue -Key 'SHARED_ROOTS' -Value $values['SHARED_ROOTS']).Ok) {
+        foreach ($root in $values['SHARED_ROOTS'].Split(',')) {
+            if ($values['MODEL_DIR'] -ceq $root -or (Test-ImpactPathIsBelow -Child $values['MODEL_DIR'] -Parent $root)) {
+                $errors.Add("MODEL_DIR ($($values['MODEL_DIR'])) lies inside the storage root $root; the model folder belongs outside the shared storage.")
+            }
+        }
+    }
+    if ($values.ContainsKey('PORT_MIN') -and $values.ContainsKey('PORT_MAX') -and
+        (Test-ImpactSiteSettingValue -Key 'PORT_MIN' -Value $values['PORT_MIN']).Ok -and
+        (Test-ImpactSiteSettingValue -Key 'PORT_MAX' -Value $values['PORT_MAX']).Ok) {
+        $low = [int]$values['PORT_MIN']; $high = [int]$values['PORT_MAX']
+        if ($low -gt $high) { $errors.Add("PORT_MIN ($low) is larger than PORT_MAX ($high).") }
+        elseif ($high - $low + 1 -gt 200) { $errors.Add("The port range $low to $high has $($high - $low + 1) ports; at most 200 are allowed.") }
+    }
+    if ($errors.Count -gt 0) { return @{ Settings = $null; Errors = @($errors); Warnings = @($warnings) } }
+    $settings = @{}
+    foreach ($key in $script:ImpactSiteSettingKeys) { $settings[$key] = if ($values.ContainsKey($key)) { $values[$key] } else { '' } }
+    return @{ Settings = $settings; Errors = @(); Warnings = @($warnings) }
+}
+
 function Get-ImpactWorkstationPrefill {
     <#
     .SYNOPSIS

@@ -4279,3 +4279,167 @@ Describe 'Get-ImpactWorkstationPrefill (address in the location dialog)' -Tag Un
         }
     }
 }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  The site settings file of the workstation (/etc/impact/impact.conf, spec 6.2)
+#  The GUI reader must follow exactly the rules of the workstation commands. Both
+#  are tested with the same cases: tests/workstation/vectors/*.vectors. The header
+#  of each file explains its format.
+# ═══════════════════════════════════════════════════════════════════════════════
+Describe 'Site settings reader follows the shared test cases of the workstation commands' -Tag Unit {
+    BeforeAll {
+        $script:vectorDir = Join-Path $PSScriptRoot 'workstation' 'vectors'
+
+        # The lines of a vectors file. The file is read as bytes and split at LF only
+        # (no .Trim(): a blank can be part of a case). A CR right before the LF is
+        # dropped (a Windows checkout may add it); any other CR means the file is
+        # damaged, and the test stops.
+        function Get-VectorLines {
+            param([string]$Path)
+            $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($Path))
+            $result = @()
+            foreach ($line in $text.Split([char]"`n")) {
+                if ($line.Length -gt 0 -and $line[$line.Length - 1] -eq [char]13) { $line = $line.Substring(0, $line.Length - 1) }
+                if ($line.IndexOf([char]13) -ge 0) { throw "The file $Path contains a lone carriage return." }
+                $result += , $line
+            }
+            return $result
+        }
+
+        # The bytes of a text written with the escapes of the vectors files:
+        # \n LF, \r CR, \t tab, \\ one backslash, \xHH the byte HH.
+        function ConvertFrom-VectorEscapes {
+            param([string]$Text)
+            $bytes = [System.Collections.Generic.List[byte]]::new()
+            $i = 0
+            while ($i -lt $Text.Length) {
+                $c = $Text[$i]
+                if ($c -eq '\' -and $i + 1 -lt $Text.Length) {
+                    $n = $Text[$i + 1]
+                    switch -CaseSensitive ([string]$n) {
+                        'n'  { $bytes.Add(10); $i += 2; continue }
+                        'r'  { $bytes.Add(13); $i += 2; continue }
+                        't'  { $bytes.Add(9);  $i += 2; continue }
+                        '\'  { $bytes.Add(92); $i += 2; continue }
+                        'x'  { $bytes.Add([Convert]::ToByte($Text.Substring($i + 2, 2), 16)); $i += 4; continue }
+                    }
+                    if ($n -cin @('n', 'r', 't', '\', 'x')) { continue }
+                }
+                foreach ($b in [System.Text.Encoding]::UTF8.GetBytes([string]$c)) { $bytes.Add($b) }
+                $i++
+            }
+            return , $bytes.ToArray()
+        }
+
+        # "VERDICT NAME CONTENT": the content is everything after the second space.
+        function Split-VectorCase {
+            param([string]$Line)
+            $first = $Line.IndexOf(' ')
+            $second = $Line.IndexOf(' ', $first + 1)
+            if ($second -lt 0) { return @{ Verdict = $Line.Substring(0, $first); Name = $Line.Substring($first + 1); Content = '' } }
+            return @{ Verdict = $Line.Substring(0, $first); Name = $Line.Substring($first + 1, $second - $first - 1); Content = $Line.Substring($second + 1) }
+        }
+    }
+
+    It 'Reads every file of settings-lines.vectors as the workstation does' {
+        $lines = Get-VectorLines -Path (Join-Path $script:vectorDir 'settings-lines.vectors')
+        $cases = @()
+        $current = $null
+        foreach ($line in $lines) {
+            if ($line -cmatch '^(ACCEPT|REFUSE) ') {
+                $current = Split-VectorCase -Line $line
+                $current['Expected'] = [System.Collections.Generic.List[string]]::new()
+                $cases += $current
+            } elseif ($line.StartsWith('=> ') -and $current) {
+                $current['Expected'].Add([System.Text.Encoding]::UTF8.GetString((ConvertFrom-VectorEscapes -Text $line.Substring(3))))
+            }
+        }
+        $cases.Count | Should -BeGreaterOrEqual 40 -Because 'the file holds the shared cases; fewer means it was not read correctly'
+        $wrong = foreach ($case in $cases) {
+            $bytes = ConvertFrom-VectorEscapes -Text $case.Content
+            $result = InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ B = $bytes } { param($B) ConvertFrom-ImpactKeyValueBytes -Bytes $B }
+            $accepted = $result.Errors.Count -eq 0
+            if ($case.Verdict -ceq 'ACCEPT') {
+                $found = @($result.Values.Keys | ForEach-Object { "$_=$($result.Values[$_])" })
+                if (-not $accepted) { "$($case.Name): expected ACCEPT, refused: $($result.Errors -join ' | ')" }
+                elseif (-not [string]::Equals(($found -join "`n"), (@($case.Expected) -join "`n"), [System.StringComparison]::Ordinal)) { "$($case.Name): expected [$(@($case.Expected) -join ', ')], found [$($found -join ', ')]" }
+            } elseif ($accepted) {
+                "$($case.Name): expected REFUSE, accepted"
+            }
+        }
+        @($wrong) | Should -BeNullOrEmpty
+    }
+
+    It 'Checks every value of settings-values.vectors as the workstation does' {
+        $lines = Get-VectorLines -Path (Join-Path $script:vectorDir 'settings-values.vectors')
+        $cases = @($lines | Where-Object { $_ -cmatch '^(ACCEPT|REFUSE) ' } | ForEach-Object { Split-VectorCase -Line $_ })
+        $cases.Count | Should -BeGreaterOrEqual 100 -Because 'the file holds the shared cases; fewer means it was not read correctly'
+        $wrong = foreach ($case in $cases) {
+            $bytes = ConvertFrom-VectorEscapes -Text $case.Content
+            # A value that is no valid UTF-8 never reaches the value check: the line
+            # reader refuses the whole file. So it counts as refused here.
+            try { $value = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes); $decoded = $true }
+            catch { $decoded = $false }
+            $ok = $false
+            if ($decoded) {
+                $ok = (InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ K = $case.Name; V = $value } { param($K, $V) Test-ImpactSiteSettingValue -Key $K -Value $V }).Ok
+            }
+            if (($case.Verdict -ceq 'ACCEPT') -ne $ok) { "$($case.Verdict) $($case.Name) '$($case.Content)': the GUI says $(if ($ok) { 'accepted' } else { 'refused' })" }
+        }
+        @($wrong) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'ConvertFrom-ImpactSiteSettings (the whole site settings file)' -Tag Unit {
+    BeforeAll {
+        # A complete, valid file with neutral values.
+        $script:goodConf = @(
+            'IMPACT_CONF_VERSION=1', 'MIN_GUI_VERSION=2.1.0', 'ACCESS_MODE=tunnel',
+            'REPO_BASE=%h/Repositories', 'MODEL_DIR=/srv/impact/models', 'SHARED_GROUP=impact',
+            'SHARED_ROOTS=/srv/model-storage', 'MIN_FREE_GB=200', 'PORT_MIN=8787', 'PORT_MAX=8830',
+            'ADMIN_CONTACT=Alice Example'
+        ) -join "`n"
+    }
+
+    It 'Reads a complete file; missing optional keys are empty' {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($script:goodConf + "`n")
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ B = $bytes } {
+            param($B)
+            $r = ConvertFrom-ImpactSiteSettings -Bytes $B
+            $r.Errors | Should -BeNullOrEmpty
+            $r.Settings['ACCESS_MODE'] | Should -BeExactly 'tunnel'
+            $r.Settings['DEPUTY_CONTACT'] | Should -BeExactly ''
+        }
+    }
+
+    It 'Refuses a file without a required key, and names the key' {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($script:goodConf -replace '(?m)^ADMIN_CONTACT=.*$', '') + "`n")
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ B = $bytes } {
+            param($B)
+            $r = ConvertFrom-ImpactSiteSettings -Bytes $B
+            $r.Settings | Should -BeNullOrEmpty
+            ($r.Errors -join ' ') | Should -Match 'ADMIN_CONTACT is missing'
+        }
+    }
+
+    It 'Ignores an unknown key with a warning' {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($script:goodConf + "`nNEW_KEY=1`n")
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ B = $bytes } {
+            param($B)
+            $r = ConvertFrom-ImpactSiteSettings -Bytes $B
+            $r.Errors | Should -BeNullOrEmpty
+            ($r.Warnings -join ' ') | Should -Match 'NEW_KEY is unknown'
+        }
+    }
+
+    It 'Refuses MODEL_DIR inside a storage root and a port range that is too large' {
+        $text = ($script:goodConf -replace 'MODEL_DIR=/srv/impact/models', 'MODEL_DIR=/srv/model-storage/models') -replace 'PORT_MAX=8830', 'PORT_MAX=9999'
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($text + "`n")
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ B = $bytes } {
+            param($B)
+            $r = ConvertFrom-ImpactSiteSettings -Bytes $B
+            ($r.Errors -join ' ') | Should -Match 'lies inside the storage root'
+            ($r.Errors -join ' ') | Should -Match 'at most 200 are allowed'
+        }
+    }
+}

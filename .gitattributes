@@ -11,3 +11,6 @@
 
 # The application icon is binary: git must never change bytes inside it.
 *.ico binary
+# The shared test cases of the settings reader keep LF line ends on every system: the
+# bash tests and the GUI tests read them byte by byte.
+*.vectors text eol=lf
