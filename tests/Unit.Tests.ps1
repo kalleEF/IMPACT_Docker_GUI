@@ -3757,7 +3757,11 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             # Step 4: the combined list ($runCmd) reaches docker unchanged. Inside the code
             # of the Start button $runCmd is set only by the line of step 3, and the next
             # docker command after that line is exactly  & docker $runCmd  (an addition
-            # such as  & docker $runCmd --privileged  would fail here).
+            # such as  & docker $runCmd --privileged  would fail here), or the list goes
+            # unchanged to the module function  Invoke-ImpactDockerRun -State $State
+            # -Arguments $runCmd , which runs it as it is (and changes only the RStudio port
+            # in REMOTE tunnel mode when Docker reports it as taken, spec 7.2 step 5; tested
+            # in 'Starts again on the next free port in tunnel mode, and only there').
             $startCode = Get-GuardEnclosingScriptBlock -Node $call
             [object]::ReferenceEquals((Get-GuardEnclosingScriptBlock -Node $handOver), $startCode) | Should -BeTrue -Because "the call of Build-DockerRunCommand and the line that builds `$runCmd must both be in the code of the Start button"
             $runCmdAssignments = @(Get-GuardAssignments -Scope $startCode -Name 'runCmd')
@@ -3766,14 +3770,14 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             $dockerCallsAfter = @($startCode.FindAll({
                 param($node)
                 $node -is [System.Management.Automation.Language.CommandAst] -and
-                    $node.GetCommandName() -in @('docker', 'docker.exe') -and
+                    $node.GetCommandName() -in @('docker', 'docker.exe', 'Invoke-ImpactDockerRun') -and
                     $node.Extent.StartOffset -gt $handOver.Extent.EndOffset
             }, $true) | Sort-Object { $_.Extent.StartOffset })
             $dockerCallsAfter.Count | Should -BeGreaterThan 0 -Because "the Start button must hand `$runCmd to docker after line $($handOver.Extent.StartLineNumber) of the launcher"
             # The words of that docker command, without the '&' in front and without a
             # redirection such as '2>&1' behind it (the parser keeps those apart).
             $words = @($dockerCallsAfter[0].CommandElements | ForEach-Object { $_.Extent.Text }) -join ' '
-            $words | Should -BeExactly 'docker $runCmd' -Because "the first docker command after line $($handOver.Extent.StartLineNumber) of the launcher (it is in line $($dockerCallsAfter[0].Extent.StartLineNumber)) must be  & docker `$runCmd  with nothing added. Background: $($script:guardReason)"
+            $words | Should -BeIn @('docker $runCmd', 'Invoke-ImpactDockerRun -State $State -Arguments $runCmd') -Because "the first docker command after line $($handOver.Extent.StartLineNumber) of the launcher (it is in line $($dockerCallsAfter[0].Extent.StartLineNumber)) must be  & docker `$runCmd  or  Invoke-ImpactDockerRun -State `$State -Arguments `$runCmd  with nothing added. Background: $($script:guardReason)"
         }
     }
 
@@ -5430,6 +5434,123 @@ Describe 'REMOTE repository list: Add repository and Update docker_setup (spec 7
             $scan.Models | Should -Be @('New-Model')
         } finally {
             Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'Renew key, Reconnect from the first window, port taken at the start (spec 7.1, 7.2)' -Tag Unit {
+    Context 'Renew key' {
+        BeforeEach {
+            $script:keyDir = Join-Path ([System.IO.Path]::GetTempPath()) "impact_key_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            New-Item -ItemType Directory -Path $script:keyDir -Force | Out-Null
+            $script:keyPath = Join-Path $script:keyDir 'id_ed25519_alice'
+            Set-Content -LiteralPath $script:keyPath -Value 'old private'
+            Set-Content -LiteralPath "$($script:keyPath).pub" -Value 'old public'
+        }
+        AfterEach { Remove-Item -LiteralPath $script:keyDir -Recurse -Force -ErrorAction SilentlyContinue }
+        It 'Sets the old pair aside without deleting it' {
+            $moved = @(Move-ImpactKeyPairAside -KeyPath $script:keyPath -Stamp '20261128T120000Z')
+            $moved.Count | Should -Be 2
+            Test-Path -LiteralPath $script:keyPath | Should -BeFalse
+            Get-Content -LiteralPath "$($script:keyPath).old-20261128T120000Z" | Should -Be 'old private'
+            Get-Content -LiteralPath "$($script:keyPath).pub.old-20261128T120000Z" | Should -Be 'old public'
+        }
+        It 'Puts the old pair back after a failed renewal' {
+            $moved = @(Move-ImpactKeyPairAside -KeyPath $script:keyPath -Stamp '20261128T120000Z')
+            Set-Content -LiteralPath $script:keyPath -Value 'half new'
+            Restore-ImpactKeyPair -KeyPath $script:keyPath -Moved $moved
+            Get-Content -LiteralPath $script:keyPath | Should -Be 'old private'
+            Get-Content -LiteralPath "$($script:keyPath).pub" | Should -Be 'old public'
+            @(Get-ChildItem -LiteralPath $script:keyDir -Filter '*.old-*').Count | Should -Be 0
+        }
+        It 'Changes nothing in NonInteractive mode' {
+            Enable-NonInteractiveMode
+            try {
+                $state = New-TestSessionState -UserName 'alice'
+                $state.Paths.SshPrivate = $script:keyPath
+                Invoke-ImpactKeyRenewal -State $state | Should -BeFalse
+                Get-Content -LiteralPath $script:keyPath | Should -Be 'old private'
+            } finally { Disable-NonInteractiveMode }
+        }
+    }
+
+    Context 'Reconnect candidates' {
+        BeforeAll {
+            $script:savedTunnels = $env:IMPACT_TUNNELS_FILE
+            $script:tunnelDir = Join-Path ([System.IO.Path]::GetTempPath()) "impact_reconnect_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            New-Item -ItemType Directory -Path $script:tunnelDir -Force | Out-Null
+            $env:IMPACT_TUNNELS_FILE = Join-Path $script:tunnelDir 'tunnels.json'
+        }
+        AfterAll {
+            $env:IMPACT_TUNNELS_FILE = $script:savedTunnels
+            Remove-Item -LiteralPath $script:tunnelDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        It 'Offers the sessions of this PC that name user, folder, address and account, once each' {
+            $me = [Environment]::MachineName
+            $records = @(
+                @{ ComputerName = $me; UserName = 'alice'; RepoFolder = 'Model-A'; Address = '192.0.2.24'; Account = 'alice'; PcPort = 18787 },
+                @{ ComputerName = $me; UserName = 'alice'; RepoFolder = 'Model-A'; Address = '192.0.2.24'; Account = 'alice'; PcPort = 18788 },
+                @{ ComputerName = 'OTHER-PC'; UserName = 'bob'; RepoFolder = 'Model-B'; Address = '192.0.2.24'; Account = 'bob'; PcPort = 18789 },
+                @{ ComputerName = $me; UserName = ''; RepoFolder = 'Old'; Address = '192.0.2.24'; Account = 'alice'; PcPort = 18790 }
+            )
+            InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ Records = $records } {
+                param($Records)
+                Write-ImpactJsonFile -Path (Get-ImpactTunnelsPath) -Data @{ Tunnels = $Records }
+            }
+            $candidates = @(Get-ImpactReconnectCandidates)
+            $candidates.Count | Should -Be 1
+            $candidates[0].RepoFolder | Should -Be 'Model-A'
+            $candidates[0].Text | Should -Be 'Model-A (alice@192.0.2.24)'
+        }
+        It 'Offers nothing without records' {
+            Remove-Item -LiteralPath $env:IMPACT_TUNNELS_FILE -Force -ErrorAction SilentlyContinue
+            @(Get-ImpactReconnectCandidates).Count | Should -Be 0
+        }
+    }
+
+    Context 'Port taken at the start' {
+        It 'Recognises the port errors of Docker' {
+            Test-ImpactPortTakenError -Text 'docker: Error response from daemon: driver failed programming external connectivity on endpoint x: Bind for 127.0.0.1:8790 failed: port is already allocated.' | Should -BeTrue
+            Test-ImpactPortTakenError -Text 'listen tcp4 127.0.0.1:8790: bind: address already in use' | Should -BeTrue
+            Test-ImpactPortTakenError -Text 'Conflict. The container name "/x" is already in use' | Should -BeFalse
+        }
+        It 'Replaces only the RStudio port of the publish argument' {
+            $run = @('run', '-d', '--name', 'x', '-p', '127.0.0.1:8790:8787', '--label', 'impact.access=tunnel', 'img')
+            $changed = @(Set-ImpactPublishPort -Arguments $run -Port '8791')
+            $changed[5] | Should -Be '127.0.0.1:8791:8787'
+            ($changed -join ' ') | Should -Be 'run -d --name x -p 127.0.0.1:8791:8787 --label impact.access=tunnel img'
+            $run[5] | Should -Be '127.0.0.1:8790:8787'
+            (@(Set-ImpactPublishPort -Arguments @('-p', '8790:8787') -Port '8792'))[1] | Should -Be '8792:8787'
+        }
+        It 'Starts again on the next free port in tunnel mode, and only there' {
+            $global:ImpactTestRuns = [System.Collections.Generic.List[string]]::new()
+            Mock docker {
+                $joined = ($args | ForEach-Object { $_ }) -join ' '
+                $global:ImpactTestRuns.Add($joined)
+                if ($joined -match '^run .*127\.0\.0\.1:8790:8787') { $global:LASTEXITCODE = 125; return 'Bind for 127.0.0.1:8790 failed: port is already allocated' }
+                $global:LASTEXITCODE = 0
+                return 'abc123'
+            } -ModuleName 'IMPACT_Docker_GUI'
+            Mock Select-ImpactWorkstationPort { 8791 } -ModuleName 'IMPACT_Docker_GUI'
+            Mock Get-ImpactAccessMode { 'tunnel' } -ModuleName 'IMPACT_Docker_GUI'
+            try {
+                $state = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.24'
+                $state.ContainerName = 'R_alice'
+                $result = Invoke-ImpactDockerRun -State $state -Arguments @('run', '-d', '--name', 'R_alice', '-p', '127.0.0.1:8790:8787', 'img')
+                $result.ExitCode | Should -Be 0
+                $result.Port | Should -Be '8791'
+                @($global:ImpactTestRuns | Where-Object { $_ -match 'rm -f R_alice' }).Count | Should -Be 1
+                @($global:ImpactTestRuns | Where-Object { $_ -match '^run .*127\.0\.0\.1:8791:8787' }).Count | Should -Be 1
+
+                Mock Get-ImpactAccessMode { 'direct' } -ModuleName 'IMPACT_Docker_GUI'
+                $global:ImpactTestRuns.Clear()
+                $direct = Invoke-ImpactDockerRun -State $state -Arguments @('run', '-d', '--name', 'R_alice', '-p', '127.0.0.1:8790:8787', 'img')
+                $direct.ExitCode | Should -Be 125
+                $direct.Port | Should -BeNullOrEmpty
+                $global:ImpactTestRuns.Count | Should -Be 1
+            } finally {
+                Remove-Variable -Name ImpactTestRuns -Scope Global -ErrorAction SilentlyContinue
+            }
         }
     }
 }

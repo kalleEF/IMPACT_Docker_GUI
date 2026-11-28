@@ -412,14 +412,24 @@ fi; true; } && echo KNOWN_HOSTS_OK
     $formRepo.AcceptButton = $buttonOk
     $formRepo.CancelButton = $buttonCancel
 
-    $repoResult = $formRepo.ShowDialog()
-    if ($repoResult -ne [System.Windows.Forms.DialogResult]::OK) {
-        Write-Log 'Repository selection cancelled.' 'Warn'
-        return $false
+    # Reconnect (spec 7.1): the repository of the recorded session, without the dialog when
+    # the copy is still there. The mark is used once, so "back" leads to the normal windows.
+    $reconnectRepo = [string]$State.Metadata['ReconnectRepo']
+    $State.Metadata['ReconnectRepo'] = $null
+    $autoRepo = $null
+    if ($reconnectRepo) { $autoRepo = @($repoUi.Repos | Where-Object { $_.Name -ceq $reconnectRepo }) | Select-Object -First 1 }
+    if ($autoRepo) {
+        $selectedRepo = [string]$autoRepo.Name
+        Write-Log "Reconnect: repository $selectedRepo chosen without the dialog." 'Info'
+    } else {
+        $repoResult = $formRepo.ShowDialog()
+        if ($repoResult -ne [System.Windows.Forms.DialogResult]::OK) {
+            Write-Log 'Repository selection cancelled.' 'Warn'
+            return $false
+        }
+        # The folder name of the chosen line (the line may carry a note behind the name).
+        $selectedRepo = [string]$repoUi.ByText[[string]$listBox.SelectedItem].Name
     }
-
-    # The folder name of the chosen line (the line may carry a note behind the name).
-    $selectedRepo = [string]$repoUi.ByText[[string]$listBox.SelectedItem].Name
 
     # The folder name is reused as the container name, the image name and the folder name
     # inside the container. Folder names with spaces, brackets or umlauts (for example
@@ -1713,6 +1723,14 @@ function Show-ContainerManager {
     # $btnStart.Add_Click) so that Invoke-ManagerButtonAction, further below, can run it
     # inside a safety net that turns an unexpected error into a friendly message (B4-R5).
     $startClickBody = {
+        # After "Reconnect" no password was entered (spec 7.1). A new start needs one:
+        # the remembered one of this user, or a new one.
+        if (-not $State.Password) {
+            $chosenPassword = Get-ImpactRememberedPassword -UserName $State.UserName
+            if (-not $chosenPassword) { $chosenPassword = Show-ImpactNewPasswordDialog -UserName $State.UserName -Intro "Choose the RStudio password for this container. A good form is four random words: press 'Suggest'." }
+            if (-not $chosenPassword) { return }
+            $State.Password = $chosenPassword
+        }
         # REMOTE through the tunnel (spec 7.2 step 5): the first free workstation port from
         # PORT_MIN to PORT_MAX, chosen now and shown in the (read-only) port box.
         if ((Get-ImpactAccessMode -State $State) -eq 'tunnel' -and -not $State.Metadata.ContainerRunning) {
@@ -2545,9 +2563,15 @@ function Show-ContainerManager {
         $runCmdForLog = $runCmd | ForEach-Object { if ("$_" -like 'PASSWORD=*') { 'PASSWORD=***' } else { $_ } }
         Write-Log "Starting container with: docker $($runCmdForLog -join ' ')" 'Debug'
 
-        $rc = & docker $runCmd 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            $runExit = $LASTEXITCODE
+        # Invoke-ImpactDockerRun runs the list as it is. REMOTE through the tunnel (spec 7.2
+        # step 5): when a colleague took the chosen workstation port at the same moment, it
+        # takes the next free port (at most three times) and says which one in .Port.
+        $runResult = Invoke-ImpactDockerRun -State $State -Arguments $runCmd
+        $rc = $runResult.Output
+        $runExit = $runResult.ExitCode
+        $retryPort = $runResult.Port
+        if ($retryPort) { $txtPort.Text = $retryPort }
+        if ($runExit -ne 0) {
             $friendlyError = Format-DockerError -RawError ([string]$rc)
             Write-Log "Docker run failed (exit=$runExit): $rc" 'Error'
             & $removeFreshVolumes
@@ -2687,6 +2711,7 @@ function Show-ContainerManager {
         $State.Metadata.ActiveRepoPath = $projectRoot
         $State.Metadata.ActiveIsRemote = ($State.ContainerLocation -like 'REMOTE@*')
         $State.Metadata.ActivePort = if ($portOverride) { $portOverride } else { '8787' }
+        if ($retryPort) { $State.Metadata.ActivePort = $retryPort }
 
         $btnStart.Enabled = $false
         $btnStop.Enabled = $true
@@ -3032,7 +3057,9 @@ function Invoke-ImpactGui {
             }
             2 { # Credentials dialog
                 $r = Show-CredentialDialog -State $state
-                if ($r -eq 'next') { $step++ }
+                # 'reconnect' (spec 7.1): a recorded remote session; the location window is
+                # skipped below.
+                if ($r -eq 'next' -or $r -eq 'reconnect') { $step++ }
                 else { return } # cancel or failure - exit
             }
             3 { # SSH key setup (automated - no back)
@@ -3040,10 +3067,15 @@ function Invoke-ImpactGui {
                 $step++
             }
             4 { # Location selection dialog
-                $r = Select-Location -State $state
-                if ($r -eq 'next') { $step++ }
-                elseif ($r -eq 'back') { $step = 2 } # back to credentials
-                else { return } # cancel - exit
+                if ($state.Metadata['ReconnectRepo']) {
+                    # Reconnect: workstation and account come from the recorded session.
+                    $step++
+                } else {
+                    $r = Select-Location -State $state
+                    if ($r -eq 'next') { $step++ }
+                    elseif ($r -eq 'back') { $step = 2 } # back to credentials
+                    else { return } # cancel - exit
+                }
             }
             5 { # Preparation (local/remote)
                 $prepOk = $false

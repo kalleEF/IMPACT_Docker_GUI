@@ -2597,7 +2597,10 @@ function Show-ImpactNewPasswordDialog {
         Returns the password, or $null when the person cancels (always $null in
         NonInteractive mode).
     #>
-    param([string]$UserName)
+    param(
+        [string]$UserName,
+        [string]$Intro = "The new password works from now on, also for this session. A good form is four random words: press 'Suggest'."
+    )
     if ($script:NonInteractive) {
         Write-Log 'NonInteractive: no new password asked.' 'Info'
         return $null
@@ -2613,7 +2616,7 @@ function Show-ImpactNewPasswordDialog {
     Set-FormCenterOnCurrentScreen -Form $form
     Apply-ThemeToForm -Form $form
     $intro = New-Object System.Windows.Forms.Label -Property @{
-        Text = "The new password works from now on, also for this session. A good form is four random words: press 'Suggest'."
+        Text = $Intro
         Location = New-Object System.Drawing.Point(14,12); Size = New-Object System.Drawing.Size(430,40)
     }
     Style-Label -Label $intro
@@ -2823,7 +2826,30 @@ function Show-CredentialDialog {
     # Filled by the Continue handler once everything is valid. A hashtable is used
     # because the handler runs in its own scope: a plain variable assigned there would
     # not be visible here after the dialog closes.
-    $accepted = @{ UserName = $null }
+    $accepted = @{ UserName = $null; Reconnect = $null }
+
+    # Spec 7.1: when this PC recorded a remote session, an extra choice reconnects to it.
+    # It needs the key only (no password): the location and repository windows are
+    # skipped, and the container manager finds the running container.
+    $reconnectCandidates = @(Get-ImpactReconnectCandidates)
+    if ($reconnectCandidates.Count -gt 0) {
+        $form.Height += 44
+        $reconnectText = if ($reconnectCandidates.Count -eq 1) { "Reconnect to $($reconnectCandidates[0].RepoFolder) on the workstation" } else { 'Reconnect to a session on the workstation' }
+        $buttonReconnect = New-Object System.Windows.Forms.Button -Property @{ Text = $reconnectText; Location = New-Object System.Drawing.Point(170,366); Size = New-Object System.Drawing.Size(330,34) }
+        Style-Button -Button $buttonReconnect -Variant 'secondary'
+        $buttonReconnect.Add_Click({
+            $pick = $reconnectCandidates[0]
+            if ($reconnectCandidates.Count -gt 1) {
+                $pickedText = Show-ImpactChoice -Title 'Reconnect' -Text 'Which session do you want to reconnect to?' -Choices @($reconnectCandidates | ForEach-Object { $_.Text })
+                if (-not $pickedText) { return }
+                $pick = @($reconnectCandidates | Where-Object { $_.Text -eq $pickedText })[0]
+            }
+            $accepted.Reconnect = $pick
+            $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $form.Close()
+        })
+        $form.Controls.Add($buttonReconnect)
+    }
 
     $buttonOK.Add_Click({
         # 1) Quick local checks (no network needed).
@@ -2878,6 +2904,18 @@ function Show-CredentialDialog {
 
     $result = $form.ShowDialog()
     Write-Log "Credential dialog result: $result" 'Debug'
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $accepted.Reconnect) {
+        # Reconnect: the session's user, workstation and account; no password needed.
+        $pick = $accepted.Reconnect
+        $State.UserName = [string]$pick.UserName
+        $State.RemoteUser = [string]$pick.Account
+        $State.RemoteHostIp = [string]$pick.Address
+        $State.RemoteHost = New-RemoteHostString -RemoteUser $State.RemoteUser -Address $State.RemoteHostIp
+        $State.ContainerLocation = "REMOTE@$($State.RemoteHostIp)"
+        $State.Metadata['ReconnectRepo'] = [string]$pick.RepoFolder
+        Write-Log "Reconnecting to $($pick.Text) for $($State.UserName)." 'Info'
+        return 'reconnect'
+    }
     if ($result -ne [System.Windows.Forms.DialogResult]::OK -or -not $accepted.UserName) {
         if ($hadPreviousCredentials) {
             # Reached via "Back": keep the credentials that were already checked and
@@ -4704,6 +4742,114 @@ function Get-ImpactRemoteSiteInfo {
     return $info
 }
 
+function Move-ImpactKeyPairAside {
+    <#
+    .SYNOPSIS
+        Renames the key pair <KeyPath> and <KeyPath>.pub to '<name>.old-<UTC time>', so a
+        new pair can be created in their place. Nothing is deleted.
+    .OUTPUTS
+        One @{ From; To } per file that was moved.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$KeyPath,
+        [string]$Stamp = ([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))
+    )
+    $moved = @()
+    foreach ($file in @($KeyPath, "$KeyPath.pub")) {
+        if (Test-Path -LiteralPath $file) {
+            $target = "$file.old-$Stamp"
+            Move-Item -LiteralPath $file -Destination $target -ErrorAction Stop
+            $moved += @{ From = $file; To = $target }
+        }
+    }
+    return $moved
+}
+
+function Restore-ImpactKeyPair {
+    <#
+    .SYNOPSIS
+        Undoes Move-ImpactKeyPairAside after a failed renewal: removes what was created at
+        <KeyPath> since, and moves the old files back.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$KeyPath,
+        [object[]]$Moved = @()
+    )
+    foreach ($file in @($KeyPath, "$KeyPath.pub")) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($item in $Moved) { Move-Item -LiteralPath $item.To -Destination $item.From -Force -ErrorAction SilentlyContinue }
+}
+
+function Show-ImpactKeyRenewedDialog {
+    <#
+    .SYNOPSIS
+        After "Renew key": the new public key with a copy button, and the step that is left
+        for the workstation (the administrator enrols the new key).
+    #>
+    param([string]$PublicKey, [string[]]$OldFiles = @())
+    if ($script:NonInteractive) { return }
+    $oldText = if ($OldFiles.Count -gt 0) { "The old key files are kept on this PC as:`r`n  " + ($OldFiles -join "`r`n  ") + "`r`n`r`n" } else { '' }
+    $text = "Your new key is ready on this PC. $($oldText)Step left for the workstation: the administrator must enrol the new public key for your workstation account; the old key no longer works there. Send the public key below to the administrator (for example by e-mail; it is not secret). Until then, IMPACT can start containers on this PC only.`r`n`r`nOn GitHub, delete your old IMPACT key (https://github.com/settings/keys) once the new one works."
+    $form = New-Object System.Windows.Forms.Form -Property @{ Text = 'Key renewed'; Size = New-Object System.Drawing.Size(640, 450); FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false }
+    Set-FormCenterOnCurrentScreen -Form $form
+    Apply-ThemeToForm -Form $form
+    $label = New-Object System.Windows.Forms.TextBox -Property @{ Text = $text; Multiline = $true; ReadOnly = $true; BorderStyle = 'None'; Location = New-Object System.Drawing.Point(14, 12); Size = New-Object System.Drawing.Size(600, 200) }
+    Style-TextBox -TextBox $label
+    $form.Controls.Add($label)
+    $keyBox = New-Object System.Windows.Forms.TextBox -Property @{ Text = $PublicKey; Multiline = $true; ReadOnly = $true; WordWrap = $true; Location = New-Object System.Drawing.Point(14, 220); Size = New-Object System.Drawing.Size(600, 110) }
+    Style-TextBox -TextBox $keyBox
+    $form.Controls.Add($keyBox)
+    $copy = New-Object System.Windows.Forms.Button -Property @{ Text = 'Copy public key'; Location = New-Object System.Drawing.Point(14, 345); Size = New-Object System.Drawing.Size(160, 34) }
+    Style-Button -Button $copy -Variant 'primary'
+    $copy.Add_Click({ if ($PublicKey) { [System.Windows.Forms.Clipboard]::SetText($PublicKey) } })
+    $form.Controls.Add($copy)
+    $close = New-Object System.Windows.Forms.Button -Property @{ Text = 'Close'; Location = New-Object System.Drawing.Point(494, 345); Size = New-Object System.Drawing.Size(120, 34); DialogResult = [System.Windows.Forms.DialogResult]::OK }
+    Style-Button -Button $close -Variant 'secondary'
+    $form.Controls.Add($close)
+    $form.AcceptButton = $close
+    [void]$form.ShowDialog()
+}
+
+function Invoke-ImpactKeyRenewal {
+    <#
+    .SYNOPSIS
+        "Renew key" (spec 7.1): creates a new key pair and guides through the two follow-up
+        steps, GitHub and the administrator.
+    .DESCRIPTION
+        After a confirmation the old pair is renamed (Move-ImpactKeyPairAside), the old key
+        is taken out of the ssh-agent, and the normal key setup (Ensure-GitKeySetup) creates
+        the new pair and runs the GitHub step (show the key, check that GitHub accepts it).
+        A last window shows the public key for the administrator. When the new pair cannot
+        be created, the old pair is put back.
+        Returns $true when a new key is in place. Always $false in NonInteractive mode.
+    #>
+    param([Parameter(Mandatory)][pscustomobject]$State)
+    if ($script:NonInteractive) { return $false }
+    $keyPath = $State.Paths.SshPrivate
+    if (-not $keyPath) { $keyPath = Join-Path (Join-Path $HOME '.ssh') "id_ed25519_$($State.UserName)" }
+    $question = "Renew key creates a new key pair for $($State.UserName) on this PC and replaces the current one.`n`nAfterwards:`n1. GitHub: add the new key (IMPACT shows it and checks it).`n2. Workstation: the administrator must enrol the new key for your account; until then the workstation refuses the new key.`n`nRunning containers keep working with the old key until they are stopped. Continue?"
+    if ((Show-ImpactMessage -Text $question -Title 'Renew key' -Icon 'Warning' -Buttons 'YesNo') -ne 'Yes') { return $false }
+    try {
+        $moved = @(Move-ImpactKeyPairAside -KeyPath $keyPath)
+    } catch {
+        [void](Show-ImpactMessage -Text "The current key files could not be renamed, so no new key was created:`n$($_.Exception.Message)" -Title 'Renew key' -Icon 'Error')
+        return $false
+    }
+    Write-Log "Key renewal: old key files set aside: $(@($moved | ForEach-Object { $_.To }) -join ', ')" 'Info'
+    $oldPublic = @($moved | Where-Object { $_.From -like '*.pub' } | ForEach-Object { $_.To }) | Select-Object -First 1
+    if ($oldPublic) { try { & ssh-add -d $oldPublic 2>$null | Out-Null } catch { } }
+    $ok = $false
+    try { $ok = [bool](Ensure-GitKeySetup -State $State) } catch { Write-Log "Key renewal failed: $($_.Exception.Message)" 'Error' }
+    if (-not $ok -or -not (Test-Path -LiteralPath $keyPath)) {
+        Restore-ImpactKeyPair -KeyPath $keyPath -Moved $moved
+        [void](Show-ImpactMessage -Text 'The new key could not be created. The old key is back in place and works as before.' -Title 'Renew key' -Icon 'Error')
+        return $false
+    }
+    Show-ImpactKeyRenewedDialog -PublicKey ([string]$State.Metadata.PublicKey) -OldFiles @($moved | ForEach-Object { $_.To })
+    return $true
+}
+
 function Show-ImpactKeyNotEnrolledDialog {
     <#
     .SYNOPSIS
@@ -4892,6 +5038,30 @@ function Get-ImpactTunnelRecords {
     return @($data['Tunnels'] | Where-Object { $_ -is [hashtable] })
 }
 
+function Get-ImpactReconnectCandidates {
+    <#
+    .SYNOPSIS
+        The remote sessions of this PC that the first window offers to reconnect to
+        (spec 7.1): tunnel records of this computer that name the GitHub user, the
+        repository folder, the workstation address and the account. One entry per session.
+    .OUTPUTS
+        @(@{ UserName; RepoFolder; Address; Account; Text })
+    #>
+    $seen = @{}
+    $candidates = @()
+    foreach ($record in @(Get-ImpactTunnelRecords)) {
+        if ([string]$record['ComputerName'] -ne [Environment]::MachineName) { continue }
+        $userName = [string]$record['UserName']; $folder = [string]$record['RepoFolder']
+        $address = [string]$record['Address']; $account = [string]$record['Account']
+        if (-not ($userName -and $folder -and $address -and $account)) { continue }
+        $key = "$account@$address/$folder"
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $candidates += @{ UserName = $userName; RepoFolder = $folder; Address = $address; Account = $account; Text = "$folder ($account@$address)" }
+    }
+    return $candidates
+}
+
 function Update-ImpactTunnelRecords {
     <#
     .SYNOPSIS
@@ -5078,7 +5248,11 @@ function Start-ImpactTunnel {
         [string]$ContainerId,
         [string]$ContainerName,
         [string]$LogFile,
-        [string]$SshExe
+        [string]$SshExe,
+        # For the "Reconnect" choice of the first window (spec 7.1): the GitHub name and
+        # the repository folder of the session.
+        [string]$UserName,
+        [string]$RepoFolder
     )
     if (-not $SshExe) { $SshExe = Get-ImpactSshExePath }
     if (-not $SshExe) { throw 'No ssh program was found on this PC (Windows OpenSSH client).' }
@@ -5103,6 +5277,7 @@ function Start-ImpactTunnel {
         SshPath = if ($identity -and $identity.Path) { $identity.Path } else { $SshExe }
         PcPort = $PcPort; Address = $Address; Account = $Account; WorkstationPort = $WorkstationPort
         ContainerId = $ContainerId; ContainerName = $ContainerName; LogFile = $LogFile
+        UserName = $UserName; RepoFolder = $RepoFolder
         StartedUtc = [DateTime]::UtcNow.ToString('o')
     }
     [void](Update-ImpactTunnelRecords -RemovePcPort $PcPort -Add $record)
@@ -5149,7 +5324,7 @@ function Restart-ImpactTunnel {
         Write-Log "The PC port $port did not become free; the tunnel is not restarted on it." 'Warn'
         return $null
     }
-    return Start-ImpactTunnel -KeyFile $KeyFile -PcPort $port -WorkstationPort ([int]$Record['WorkstationPort']) -Account $Record['Account'] -Address $Record['Address'] -SshPort $SshPort -ContainerId $Record['ContainerId'] -ContainerName $Record['ContainerName'] -SshExe $SshExe
+    return Start-ImpactTunnel -KeyFile $KeyFile -PcPort $port -WorkstationPort ([int]$Record['WorkstationPort']) -Account $Record['Account'] -Address $Record['Address'] -SshPort $SshPort -ContainerId $Record['ContainerId'] -ContainerName $Record['ContainerName'] -SshExe $SshExe -UserName ([string]$Record['UserName']) -RepoFolder ([string]$Record['RepoFolder'])
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -5416,7 +5591,8 @@ function Start-ImpactSessionTunnel {
             if ($existing) { [void](Stop-ImpactTunnel -Record $existing) }
             $choice = Select-ImpactPcPort -PreferredPort (Get-ImpactRememberedPcPort -Address $State.RemoteHostIp -Model $model)
             $result = Start-ImpactTunnel -KeyFile $State.Paths.SshPrivate -PcPort $choice.Port -WorkstationPort $WorkstationPort `
-                -Account $State.RemoteUser -Address $State.RemoteHostIp -ContainerId $ContainerId -ContainerName $State.ContainerName -SshPort $SshPort
+                -Account $State.RemoteUser -Address $State.RemoteHostIp -ContainerId $ContainerId -ContainerName $State.ContainerName -SshPort $SshPort `
+                -UserName $State.UserName -RepoFolder ([string](([string]$State.Paths.RemoteRepo) -split '/')[-1])
         }
     } catch {
         Write-Log "The tunnel could not be started: $($_.Exception.Message)" 'Error'
@@ -6290,6 +6466,11 @@ function Select-Location {
     Style-Button -Button $buttonBack -Variant 'secondary'
     $formConnection.Controls.Add($buttonBack)
 
+    # "Renew key" (spec 7.1): a new key pair, then GitHub and the administrator.
+    $buttonRenew = New-Object System.Windows.Forms.Button -Property @{ Text = 'Renew key'; Location = New-Object System.Drawing.Point(330,218); Size = New-Object System.Drawing.Size(120,32) }
+    Style-Button -Button $buttonRenew -Variant 'secondary'
+    $buttonRenew.Add_Click({ [void](Invoke-ImpactKeyRenewal -State $State) })
+    $formConnection.Controls.Add($buttonRenew)
     $buttonBack.Add_Click({
         $formConnection.Tag = 'back'
         $formConnection.DialogResult = [System.Windows.Forms.DialogResult]::Abort
@@ -6790,6 +6971,72 @@ function Split-DockerCustomParams {
 # every name that starts with IMPACT_ is refused as well.
 $script:ImpactReservedEnvNames = @('PASSWORD', 'DISABLE_AUTH', 'USERID', 'GROUPID', 'USER', 'ROOT', 'UMASK',
     'RUNROOTLESS', 'DEFAULT_USER', 'CONTAINER_REPO_NAME', 'SYNC_ENABLED', 'GIT_SSH_COMMAND')
+
+function Test-ImpactPortTakenError {
+    <#
+    .SYNOPSIS
+        Does this error of 'docker run' say that the published port is taken?
+    #>
+    param([string]$Text)
+    return [bool]($Text -match '(?i)port is already allocated|address already in use')
+}
+
+function Set-ImpactPublishPort {
+    <#
+    .SYNOPSIS
+        A copy of the 'docker run' arguments with another port in the '-p' argument of
+        RStudio ('127.0.0.1:<port>:8787' or '<port>:8787'). Used when Docker reports the
+        chosen workstation port as taken at the start (spec 7.2 step 5).
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][string]$Port
+    )
+    $copy = @($Arguments)
+    for ($i = 0; $i -lt $copy.Count - 1; $i++) {
+        if ($copy[$i] -ceq '-p' -and $copy[$i + 1] -match '^(127\.0\.0\.1:)?\d+:8787$') {
+            $copy[$i + 1] = '{0}{1}:8787' -f $Matches[1], $Port
+        }
+    }
+    return $copy
+}
+
+function Invoke-ImpactDockerRun {
+    <#
+    .SYNOPSIS
+        Runs 'docker run' with the list of Build-DockerRunCommand (the Docker context in
+        front) and returns its output and exit code.
+    .DESCRIPTION
+        REMOTE through the tunnel (spec 7.2 step 5): when Docker reports the published port
+        as taken, because a colleague started at the same moment, the container of the
+        failed attempt is removed (it carries this person's container name, in case Docker
+        kept it), the next free workstation port is chosen and the start repeated, at most
+        MaxRetries times. LOCAL and REMOTE direct run once, as before.
+    .OUTPUTS
+        @{ Output; ExitCode; Port = <the new workstation port, or $null when unchanged> }
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [int]$MaxRetries = 3
+    )
+    $output = & docker @Arguments 2>&1
+    $exitCode = $LASTEXITCODE
+    $port = $null
+    $tries = 0
+    while ($exitCode -ne 0 -and $tries -lt $MaxRetries -and (Get-ImpactAccessMode -State $State) -eq 'tunnel' -and (Test-ImpactPortTakenError -Text ([string]$output))) {
+        $tries++
+        & docker @(Get-DockerContextArgs -State $State) rm -f $State.ContainerName 2>&1 | Out-Null
+        $next = Select-ImpactWorkstationPort -State $State
+        if (-not $next) { break }
+        Write-Log "The workstation port was taken at the start; trying port $next." 'Warn'
+        $port = [string]$next
+        $Arguments = @(Set-ImpactPublishPort -Arguments $Arguments -Port $port)
+        $output = & docker @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    return @{ Output = $output; ExitCode = $exitCode; Port = $port }
+}
 
 function Get-ImpactCustomParamsProblem {
     <#
@@ -7327,6 +7574,14 @@ Export-ModuleMember -Function @(
     'ConvertFrom-ImpactResultLine'
     'Get-ImpactWorkstationCommandMessage'
     'Invoke-ImpactWorkstationCommand'
+    'Move-ImpactKeyPairAside'
+    'Restore-ImpactKeyPair'
+    'Show-ImpactKeyRenewedDialog'
+    'Invoke-ImpactKeyRenewal'
+    'Get-ImpactReconnectCandidates'
+    'Test-ImpactPortTakenError'
+    'Set-ImpactPublishPort'
+    'Invoke-ImpactDockerRun'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'
