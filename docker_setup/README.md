@@ -243,7 +243,8 @@ once per start, as root, sorted by name. These scripts receive the variables of 
    person's `~/.ssh/config` (`Host github.com`, `HostName ssh.github.com` and
    `Port 443`), and for a name of the person's own with `HostName ssh.github.com`. With
    the usual settings, keys that another program writes for `github.com`, for example the
-   GUI's key scan, are therefore not used; section 3.4 names the cases in which they are.
+   GUI's key scan in LOCAL mode, are therefore not used; section 3.4 names the cases in
+   which they are.
    The log line that starts with
    `SSH uses the name github.com-published for the host key of github.com`
    confirms that SSH follows the rule; a `WARNING` line appears when it does not.
@@ -282,18 +283,21 @@ password and configures git inside the container.
   Rocker's start-up again and sets a new random password; set the password again with
   "Set new password" in the GUI.
 - **LOCAL:** the GUI passes the password with `PASSWORD`, as in earlier versions.
-- In both modes the GUI then copies the SSH key, writes the same `core.sshCommand` as
+- **REMOTE, GUI 2.1:** after the password, the GUI only checks that `git-identity` copied
+  the key and wrote `/home/rstudio/.ssh/known_hosts`. It contacts no server and writes
+  nothing, so the known hosts file keeps GitHub's published keys.
+- **LOCAL:** the GUI copies the SSH key, writes the same `core.sshCommand` as
   `git-identity`, and rewrites `/home/rstudio/.ssh/known_hosts` with the keys its own key
-  scan of `github.com` receives. Nobody checks those keys, and the image itself needs no
-  key scan. With the usual settings,
+  scan of `github.com` receives (LOCAL also works with images of older versions of this
+  folder, which store no keys). Nobody checks the scanned keys. With the usual settings,
   whichever of the two runs last, SSH accepts a server under the name `github.com` or
   `ssh.github.com` (in any spelling of section 3.2, also when `~/.ssh/config` sends
   `github.com` or a name of its own to `ssh.github.com` on port 443) only with one of
-  GitHub's published keys (`HostKeyAlias`, section 3.2). The tests run the GUI's own
-  command while a false `github.com` can be reached, also under `ssh.github.com` on port
-  443, and git refuses it afterwards. The content of `known_hosts` differs with the order:
-  after the GUI's step it holds the scanned lines, which SSH then does not use for these
-  names, and the next start of the container replaces them with the published keys.
+  GitHub's published keys (`HostKeyAlias`, section 3.2); the next start of the container
+  replaces the scanned lines with the published keys.
+- The tests run the GUI's REMOTE command while a false `github.com` can be reached, also
+  under `ssh.github.com` on port 443, and git refuses it afterwards, also in the two
+  set-ups of the next point.
 - SSH skips the rule of section 3.2 in two set-ups, and then looks up the key under the
   name it connects to:
   - `ssh` is started with `-F` and another settings file. SSH then reads no system-wide
@@ -305,12 +309,14 @@ password and configures git inside the container.
   `[ssh.github.com]:443` still apply, and the GUI's scan writes no line for these names.
   So a false `ssh.github.com` is refused under `-F`, on port 22 and on port 443, and with
   `HostKeyAlias ssh.github.com`. The tests show this before and after the GUI's step.
+  For `github.com` the user's known hosts file holds GitHub's published keys, so after
+  the GUI's REMOTE step a false `github.com` is refused in both set-ups as well.
 - These cases stay open. In each of them SSH accepts a false server:
   - **`github.com` under `-F`, and a person's own `HostKeyAlias github.com`, after the
-    GUI's step** (also when the remote is written `GitHub.com`). The GUI's scan runs last
-    and writes the keys it received under `github.com` into the person's known hosts
-    file, and SSH then uses them. Before the GUI's step both are refused. The image cannot prevent this; only a GUI without the
-    key scan closes it.
+    GUI's LOCAL step** (also when the remote is written `GitHub.com`). The LOCAL key scan
+    runs last and writes the keys it received under `github.com` into the person's known
+    hosts file, and SSH then uses them. In REMOTE the GUI scans nothing, and both are
+    refused.
   - **Under `-F`, a name that is stored nowhere:** a name with a final dot
     (`github.com.`, `ssh.github.com.`) or `github.com` on port 443. SSH accepts such a
     server on first contact, and every new container makes a first contact.
@@ -318,11 +324,12 @@ password and configures git inside the container.
     `HostKeyAlias my-github`): accepted on first contact, at every start, with or
     without the GUI.
   - **`/home/rstudio/.ssh` is a mount**, for example the person's own `.ssh` folder
-    mounted with custom parameters. `git-identity` writes nothing there. The GUI's step
-    replaces GitHub's keys in that `known_hosts` with the scanned ones and changes the
-    owner of the folder and its files to `rstudio`, and an SSH outside the container that
-    reads the file then trusts the scanned keys. SSH inside the container still refuses
-    the false server.
+    mounted with custom parameters (LOCAL; REMOTE accepts no mounts in its custom
+    parameters). `git-identity` writes nothing there. The GUI's LOCAL step replaces
+    GitHub's keys in that `known_hosts` with the scanned ones and changes the owner of the
+    folder and its files to `rstudio`, and an SSH outside the container that reads the
+    file then trusts the scanned keys. SSH inside the container still refuses the false
+    server.
   - **Remotes outside the rule:** an address in numbers (an IP address), a name of the
     person's own in `/etc/hosts`, and `gist.github.com` (GitHub's published host keys
     name `github.com` only). SSH checks them like any other server and accepts a key on

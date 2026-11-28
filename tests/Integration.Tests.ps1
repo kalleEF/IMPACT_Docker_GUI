@@ -1447,6 +1447,21 @@ Describe 'Invoke-GitChangeDetection commit and push flow (mocked)' -Tag Integrat
         $env:GIT_SSH_COMMAND | Should -Be $before
     }
 
+    It 'Local: only the files ticked in the dialog are added and committed, each as one literal name' {
+        Mock Show-GitCommitDialog { return @{ Message = 'Picked'; Push = $false; Paths = @('f.R', 'new file.R') } } -ModuleName 'IMPACT_Docker_GUI'
+        Mock git {
+            $joined = ($args | ForEach-Object { "$_" }) -join '|'
+            $script:gitCalls += $joined
+            $global:LASTEXITCODE = 0
+            if ($joined -match 'diff\|--cached') { $global:LASTEXITCODE = 1; return }
+        } -ModuleName 'IMPACT_Docker_GUI'
+        $state = New-TestSessionState -UserName 'alice' -Location 'LOCAL'
+        $result = Invoke-GitChangeDetection -State $state -RepoPath $TestDrive -IsRemote $false
+        $result.Outcome | Should -Be 'Committed'
+        ($script:gitCalls | Where-Object { $_ -match '\|add\|' }) | Should -Be '--literal-pathspecs|add|-A|--|f.R|new file.R'
+        ($script:gitCalls | Where-Object { $_ -match '\|commit\|' }) | Should -Match '\|commit\|--only\|-m\|Picked\|--\|f\.R\|new file\.R$'
+    }
+
     It 'Local: a rejected push is reported as a failure, not as success' {
         Mock git {
             $joined = ($args | ForEach-Object { "$_" }) -join ' '

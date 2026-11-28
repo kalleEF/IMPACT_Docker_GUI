@@ -36,9 +36,10 @@
 #                  next to them (for example .config/rstudio/rstudio-prefs.json) keep
 #                  the old owner, and rstudio cannot save its RStudio preferences.
 #     git-host-pattern   in git-identity.sh, the SSH rule for github.com is written as
-#                  "Host github.com", which compares capital letters exactly. After the
-#                  GUI's key scan, git then accepts a false server under the name
-#                  GitHub.com.
+#                  "Host github.com", which compares capital letters exactly. SSH then
+#                  looks up the host key of GitHub.com under that name instead of
+#                  github.com-published, so any key stored under github.com (for example
+#                  by a key scan) would be accepted for it.
 #     git-no-originalhost   in git-identity.sh, the part "Match originalhost" of the SSH
 #                  rule is left out, and only "Match host" stays. With "Host github.com"
 #                  and "HostName <address in numbers>" in ~/.ssh/config, git then accepts
@@ -350,9 +351,9 @@ expected_failures() {
             echo "[below-mount] mounts below .local, .config and .rstudio: rstudio can save its RStudio preferences"
             ;;
         git-host-pattern)
+            # Since the GUI no longer scans keys in REMOTE (version 2.1), no false key lies
+            # under github.com after its set-up, so only the lookup itself shows the mutant.
             echo "[git] no network: SSH looks up the host key of GitHub.com under the name github.com-published (HostKeyAlias)"
-            echo "[git] after the GUI's set-up: the false GitHub.com is refused (git, GIT_SSH_COMMAND)"
-            echo "[git] after the GUI's set-up: the false GitHub.com is refused (git, core.sshCommand)"
             ;;
         git-no-originalhost)
             echo "[git] stand-in server, before the GUI's set-up, ~/.ssh/config sends github.com to an address in numbers: SSH looks up the key under github.com-published"

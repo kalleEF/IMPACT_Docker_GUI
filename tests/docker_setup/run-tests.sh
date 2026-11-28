@@ -220,11 +220,12 @@ expected_system_known_hosts() {
 }
 
 # gui_ssh_setup_command OWNER: prints the shell command that the GUI runs as root inside
-# the container after the start (function Get-ContainerSshSetupCommand of
+# a REMOTE container after the start (function Get-ContainerSshSetupCommand -Remote of
 # current_version/IMPACT_Docker_GUI.psm1), for the test user "testuser" and the owner
-# OWNER ("UID:GID"). The command is read from the GUI code itself, so the tests follow a
-# change of the GUI:
-#   1. awk prints the lines between "$steps = @(" and the closing ")" of that function;
+# OWNER ("UID:GID"). REMOTE needs docker_setup version 2, the version these tests build;
+# the GUI then only checks what git-identity.sh did and writes nothing. The command is
+# read from the GUI code itself, so the tests follow a change of the GUI:
+#   1. awk prints the lines between "$remoteSteps = @(" and the closing ")" of that function;
 #   2. grep drops comment lines, and sed keeps the text between the double quotes;
 #   3. sed puts in the values of the PowerShell variables ($sshDir and the others);
 #   4. awk joins the steps with " && ", as the function does.
@@ -234,19 +235,12 @@ GUI_MODULE="$REPO_ROOT/current_version/IMPACT_Docker_GUI.psm1"
 gui_ssh_setup_command() {
     local owner="$1" steps=""
     if [[ -f "$GUI_MODULE" ]]; then
-        steps="$(awk '/^function Get-ContainerSshSetupCommand/ {f = 1} f && /\$steps = @\(/ {s = 1; next} s && /^    \)/ {exit} s' "$GUI_MODULE" \
+        steps="$(awk '/^function Get-ContainerSshSetupCommand/ {f = 1} f && /\$remoteSteps = @\(/ {s = 1; next} s && /^    \)/ {exit} s' "$GUI_MODULE" \
                  | grep -v '^[[:space:]]*#' | sed -n 's/^[[:space:]]*"\(.*\)",\{0,1\}[[:space:]]*$/\1/p')"
     fi
     if [[ -z "$steps" ]]; then
-        steps="mkdir -p \$sshDir
-chmod 700 \$sshDir
-tr -d '\\r' < \$keySource > \$keyTarget
-chmod 600 \$keyTarget
-touch \$knownHost
-{ grep -v '^github.com ' \$knownHost 2>/dev/null; ssh-keyscan -T 10 -t ed25519,ecdsa,rsa github.com 2>/dev/null || true; } > \$knownHost.tmp
-mv \$knownHost.tmp \$knownHost
-chmod 644 \$knownHost
-chown -R \$owner \$sshDir
+        steps="test -f \$keyTarget
+test -s \$knownHost
 echo KEY_FIXED"
     fi
     printf '%s\n' "$steps" | sed -e 's#\$sshDir#/home/rstudio/.ssh#g' -e 's#\$keySource#/keys/id_ed25519_testuser#g' \
@@ -2088,22 +2082,20 @@ group_git() {
         expect_equal "stand-in server: clone, commit and push work; the commit carries the git user name" "testuser" "$out"
 
         # --- The GUI's set-up while the false github.com can be reached -----------------
-        # The GUI's command (read from the GUI code) scans github.com with ssh-keyscan and
-        # writes whatever key it receives into the user's known hosts file. Here the scan
-        # reaches the stand-in server. git must still refuse it, because SSH looks up the
-        # key of github.com under the name github.com-published, which only the script
-        # writes, with GitHub's published keys.
+        # The GUI's REMOTE command (read from the GUI code) only checks what the script did:
+        # it scans nothing, so the stand-in server that answers under github.com never gets
+        # its keys into the user's known hosts file. git must refuse it in every set-up,
+        # also under "ssh -F" and with a person's own HostKeyAlias (known_gap_checks).
         in_container git sh -c "$(gui_ssh_setup_command "$PERSON_UID:$SHARED_GID")" > "$WORK/gui-setup.log" 2>&1
         expect_contains "GUI set-up with the false github.com reachable: the GUI's command runs" "$(cat "$WORK/gui-setup.log")" "KEY_FIXED"
-        # The scan really received the stand-in's keys: the user's file now holds github.com
-        # lines that are not GitHub's. "grep -v -x -F -f FILE" keeps the lines that are not
-        # in FILE.
-        expect_contains "GUI set-up with the false github.com reachable: the scan wrote keys that are not GitHub's into known_hosts" \
-            "$(in_container git /bin/bash -c "grep '^github.com ' /home/rstudio/.ssh/known_hosts | grep -c -v -x -F -f /etc/ssh/ssh_known_hosts") lines" "3 lines"
+        # The user's file holds no github.com line that is not GitHub's: "grep -v -x -F -f
+        # FILE" keeps the lines that are not in FILE, so the count must be 0.
+        expect_contains "GUI set-up with the false github.com reachable: known_hosts holds no key that is not GitHub's" \
+            "$(in_container git /bin/bash -c "grep '^github.com ' /home/rstudio/.ssh/known_hosts | grep -c -v -x -F -f /etc/ssh/ssh_known_hosts") lines" "0 lines"
         gui_refusal_checks "after the GUI's set-up"
         ssh_config_checks "after the GUI's set-up"
         no_rule_checks "after the GUI's set-up"
-        known_gap_checks "after the GUI's set-up" 1
+        known_gap_checks "after the GUI's set-up" 0
         # The other order: the script runs after the GUI (as at the next start).
         in_container git /etc/cont-init.d/git-identity > "$WORK/second-run.log" 2>&1
         gui_refusal_checks "after the script ran again"

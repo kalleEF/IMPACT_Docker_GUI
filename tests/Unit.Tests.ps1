@@ -589,6 +589,12 @@ Describe 'Container SSH setup for git' -Tag Unit {
         $cmd | Should -Match '> /home/rstudio/\.ssh/known_hosts\.tmp'
     }
 
+    It 'REMOTE only checks what the image did: no key scan, no change of owners, nothing written' {
+        $cmd = Get-ContainerSshSetupCommand -UserName 'alice' -ContainerUid '1003' -ContainerGid '1004' -Remote
+        $cmd | Should -BeExactly 'test -f /home/rstudio/.ssh/id_ed25519_alice && test -s /home/rstudio/.ssh/known_hosts && echo KEY_FIXED'
+        $cmd | Should -Not -Match 'ssh-keyscan|chown|mkdir|> '
+    }
+
     It 'A failed keyscan does not abort the ownership fix' {
         $cmd = Get-ContainerSshSetupCommand -UserName 'alice'
         $cmd | Should -Match 'github\.com 2>/dev/null \|\| true'
@@ -1667,57 +1673,6 @@ Describe 'Get-BuildInfo reads the version from the manifest' -Tag Unit {
     It 'Version equals ModuleVersion in the .psd1' {
         $manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot '..' 'current_version' 'IMPACT_Docker_GUI.psd1')
         (Get-BuildInfo).Version | Should -Be ([string]$manifest.ModuleVersion)
-    }
-}
-
-# ═══════════════════════════════════════════════════════════════════════════════
-#  ConvertTo-RemoteRepoList (remote repository picker)
-# ═══════════════════════════════════════════════════════════════════════════════
-Describe 'ConvertTo-RemoteRepoList' -Tag Unit {
-    BeforeAll {
-        # Helper: an ErrorRecord, which is how a stderr line arrives with 2>&1.
-        function New-StderrLine([string]$Text) {
-            [System.Management.Automation.ErrorRecord]::new(
-                [System.Exception]::new($Text), 'NativeCommandError',
-                [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
-        }
-    }
-
-    It 'Returns an array with Count 1 for a single repository (StrictMode safe)' {
-        # With exactly one line PowerShell would hand back a plain string; .Count on
-        # that throws under Set-StrictMode, which crashed the app before the fix.
-        Set-StrictMode -Version Latest
-        $list = @(ConvertTo-RemoteRepoList -Output 'IMPACTncd_Germany')
-        $list.Count | Should -Be 1
-        $list[0] | Should -Be 'IMPACTncd_Germany'
-    }
-
-    It 'Returns an empty array for no output' {
-        Set-StrictMode -Version Latest
-        @(ConvertTo-RemoteRepoList -Output $null).Count | Should -Be 0
-        @(ConvertTo-RemoteRepoList -Output @()).Count | Should -Be 0
-    }
-
-    It 'Drops error lines (ErrorRecords) so they never appear as repositories' {
-        $raw = @(
-            (New-StderrLine 'basename: missing operand'),
-            'IMPACTncd_Germany',
-            (New-StderrLine 'Permission denied (publickey).')
-        )
-        $list = @(ConvertTo-RemoteRepoList -Output $raw)
-        $list.Count | Should -Be 1
-        $list[0] | Should -Be 'IMPACTncd_Germany'
-    }
-
-    It 'Keeps folder names with spaces whole, trims CR and blank lines, and sorts' {
-        $raw = @("zeta`r", '', 'My Repo', '  ', 'alpha')
-        $list = @(ConvertTo-RemoteRepoList -Output $raw)
-        $list | Should -Be @('alpha', 'My Repo', 'zeta')
-    }
-
-    It 'Splits a single multi-line string into names' {
-        $list = @(ConvertTo-RemoteRepoList -Output "b_repo`na_repo`n")
-        $list | Should -Be @('a_repo', 'b_repo')
     }
 }
 
@@ -5552,5 +5507,63 @@ Describe 'Renew key, Reconnect from the first window, port taken at the start (s
                 Remove-Variable -Name ImpactTestRuns -Scope Global -ErrorAction SilentlyContinue
             }
         }
+    }
+}
+
+Describe 'Stop dialog: commit only the files the person ticks' -Tag Unit {
+    It 'Reads the quoted names of git status' {
+        ConvertFrom-GitQuotedPath -Text 'plain/file.R' | Should -BeExactly 'plain/file.R'
+        ConvertFrom-GitQuotedPath -Text '"with space.R"' | Should -BeExactly 'with space.R'
+        ConvertFrom-GitQuotedPath -Text '"a\"quote\\back\tslash"' | Should -BeExactly "a`"quote\back`tslash"
+        ConvertFrom-GitQuotedPath -Text '"Gr\303\274ne.R"' | Should -BeExactly 'Grüne.R'
+    }
+    It 'Reads the status lines with staged, new and renamed files' {
+        $entries = @(ConvertFrom-GitStatusLines -Lines @(' M a.R', '?? "new file.txt"', 'A  docker_setup/x.sh', 'R  old.R -> "new name.R"', 'MM both.R', ''))
+        $entries.Count | Should -Be 5
+        $entries[0].Staged | Should -BeFalse
+        $entries[1].Untracked | Should -BeTrue
+        $entries[1].Path | Should -Be 'new file.txt'
+        $entries[2].Staged | Should -BeTrue
+        $entries[3].Path | Should -Be 'new name.R'
+        $entries[3].OrigPath | Should -Be 'old.R'
+        $entries[4].Staged | Should -BeTrue
+    }
+    It 'Commits exactly the picked files on a real repository and leaves the rest as it was' -Skip:($IsWindows -or -not (Get-Command git -ErrorAction SilentlyContinue) -or -not (Get-Command bash -ErrorAction SilentlyContinue)) {
+        $repo = Join-Path ([System.IO.Path]::GetTempPath()) "impact pick $([guid]::NewGuid().ToString('N').Substring(0,6))"
+        $savedGlobal = $env:GIT_CONFIG_GLOBAL
+        try {
+            New-Item -ItemType Directory -Path $repo -Force | Out-Null
+            $env:GIT_CONFIG_GLOBAL = Join-Path $repo '.no-global'
+            Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Value ''
+            Set-Content -LiteralPath (Join-Path $repo '.gitignore') -Value '.no-global'
+            foreach ($name in 'a.R', 'c.R', 'keep.R') { Set-Content -LiteralPath (Join-Path $repo $name) -Value 'v1' }
+            & git -C $repo init -q
+            & git -C $repo add -A
+            & git -C $repo -c user.email=t@example.org -c user.name=t commit -q -m init
+            Set-Content -LiteralPath (Join-Path $repo 'a.R') -Value 'v2'
+            Set-Content -LiteralPath (Join-Path $repo "Grüne 'Wiese'.R") -Value 'new'
+            Set-Content -LiteralPath (Join-Path $repo 'secret.txt') -Value 'token'
+            Set-Content -LiteralPath (Join-Path $repo 'c.R') -Value 'v2'
+            & git -C $repo add c.R
+            $identity = "-c user.name='t' -c user.email='t@example.org' "
+            $command = Get-ImpactPickedCommitCommand -RepoPath $repo -Message "Pick `$HOME 'two'" -Paths @('a.R', "Grüne 'Wiese'.R") -IdentityPart $identity
+            $out = @(& bash -c $command 2>&1)
+            $LASTEXITCODE | Should -Be 0 -Because ($out -join "`n")
+            @(& git -C $repo -c core.quotePath=false show --name-only --format= HEAD) | Should -Be @("Grüne 'Wiese'.R", 'a.R')
+            (& git -C $repo log -1 --format=%s) | Should -BeExactly "Pick `$HOME 'two'"
+            @(& git -C $repo status --porcelain) | Should -Contain 'M  c.R'
+            @(& git -C $repo status --porcelain) | Should -Contain '?? secret.txt'
+            $again = @(& bash -c (Get-ImpactPickedCommitCommand -RepoPath $repo -Message 'x' -Paths @('keep.R') -IdentityPart $identity) 2>&1)
+            ($again -join ' ') | Should -Match '__IMPACT_NOTHING_TO_COMMIT__'
+        } finally {
+            $env:GIT_CONFIG_GLOBAL = $savedGlobal
+            Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    It 'Sends names and message only in base64' {
+        $command = Get-ImpactPickedCommitCommand -RepoPath '/home/alice/Repositories/R' -Message 'msg; rm -rf ~' -Paths @('$(touch x).R')
+        $command | Should -Not -Match 'touch x'
+        $command | Should -Not -Match 'rm -rf'
+        $command | Should -Match 'commit --only -F'
     }
 }

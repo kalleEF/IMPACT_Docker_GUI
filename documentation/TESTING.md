@@ -261,12 +261,13 @@ bash tests/docker_setup/check-the-tests.sh            # the fourteen deliberate 
   `FAIL`. Only an answer that shows that GitHub cannot be reached counts as no internet (the
   name cannot be resolved, the network is unreachable, the connection is refused or times
   out); any other unexpected answer is a `FAIL`.
-- Three tests of the group `git` report a known gap of the GUI as `skip`, for as long as
-  the GUI's in-container set-up (`Get-ContainerSshSetupCommand`) scans GitHub's host keys
-  without a check: after that scan, a person's own `HostKeyAlias github.com` in
-  `~/.ssh/config`, or `ssh -F`, makes SSH trust the scanned keys (`docker_setup/README.md`,
-  section 3.4). The image cannot close this gap. Once the GUI no longer scans, the three
-  tests become real checks that must pass.
+- The tests run the GUI's REMOTE in-container step (`Get-ContainerSshSetupCommand -Remote`,
+  the lines of `$remoteSteps`), which scans no host keys and writes nothing. Three tests of
+  the group `git` check that a false `github.com` is refused after that step also with a
+  person's own `HostKeyAlias github.com` in `~/.ssh/config` and with `ssh -F`
+  (`docker_setup/README.md`, section 3.4). If the GUI's command scanned keys again, these
+  tests would report the gap as `skip`. Local run: 527 tests, 519 passed, 0 failed, 8 skipped
+  (the eight checks against the real GitHub servers, without internet).
 - `check-the-tests.sh` proves that the tests notice the mistakes they exist to catch. It
   makes copies of `docker_setup/`, each with one deliberate mistake (a "mutant") in
   `entrypoint.sh` or `git-identity.sh`, and checks that the tests named for each mistake

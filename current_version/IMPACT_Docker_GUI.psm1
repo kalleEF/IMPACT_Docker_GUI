@@ -570,28 +570,6 @@ function Get-SshFailureKind {
     return 'Unknown'
 }
 
-<#
-.SYNOPSIS Turns the output of the remote "list repository folders" command into
-          a clean list of folder names.
-.DESCRIPTION Only normal output lines (strings) are kept. Error lines printed by
-             ssh or by the remote command arrive as ErrorRecord objects when the
-             call uses 2>&1; they are dropped, so messages such as "Permission
-             denied" can never show up as a repository to pick. Blank lines are
-             removed, stray carriage returns are trimmed and the names are sorted.
-             Callers should wrap the call in @(...): with exactly one repository
-             PowerShell would otherwise hand back a plain string, and under
-             Set-StrictMode reading .Count on that throws.
-#>
-function ConvertTo-RemoteRepoList {
-    param([AllowNull()][object]$Output)
-    @($Output) |
-        Where-Object { $_ -is [string] } |
-        ForEach-Object { $_ -split "`r?`n" } |
-        ForEach-Object { $_.Trim() } |
-        Where-Object { $_ } |
-        Sort-Object -Unique
-}
-
 # -----------------------------------------------------------------------------
 # Docker credentials and remote-login helpers
 # -----------------------------------------------------------------------------
@@ -1450,53 +1428,183 @@ function Get-GitRepositoryState {
     }
 }
 
+function ConvertFrom-GitQuotedPath {
+    <#
+    .SYNOPSIS
+        A path as 'git status --porcelain' prints it, back as plain text.
+    .DESCRIPTION
+        git puts a path in double quotes when it contains a space, a quote, a backslash or
+        a control character, and writes such characters as C escapes (\" \\ \t \n and
+        three octal digits for other bytes). The octal bytes are read as UTF-8. A path
+        without quotes is returned as it is.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    if ($Text.Length -lt 2 -or $Text[0] -ne '"' -or $Text[$Text.Length - 1] -ne '"') { return $Text }
+    $inner = $Text.Substring(1, $Text.Length - 2)
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    $simple = @{ 'a' = 7; 'b' = 8; 't' = 9; 'n' = 10; 'v' = 11; 'f' = 12; 'r' = 13; '"' = 34; '\' = 92 }
+    $i = 0
+    while ($i -lt $inner.Length) {
+        $c = $inner[$i]
+        if ($c -eq '\' -and $i + 1 -lt $inner.Length) {
+            $next = [string]$inner[$i + 1]
+            # Three octal digits: one byte (indexes i+1 to i+3 must exist).
+            if ($i + 3 -le $inner.Length - 1 -and $inner.Substring($i + 1, 3) -match '^[0-7]{3}$') {
+                $bytes.Add([Convert]::ToByte($inner.Substring($i + 1, 3), 8)); $i += 4; continue
+            }
+            if ($simple.ContainsKey($next)) { $bytes.Add([byte]$simple[$next]); $i += 2; continue }
+        }
+        foreach ($b in [System.Text.Encoding]::UTF8.GetBytes([string]$c)) { $bytes.Add($b) }
+        $i++
+    }
+    return [System.Text.Encoding]::UTF8.GetString($bytes.ToArray())
+}
+
+function ConvertFrom-GitStatusLines {
+    <#
+    .SYNOPSIS
+        Reads the lines of 'git status --porcelain=v1' into entries.
+    .OUTPUTS
+        @(@{ Index; Work; Path; OrigPath; Line; Staged; Untracked }). Index and Work are the
+        two status letters; OrigPath is the old name of a renamed or copied file. Staged is
+        $true when the index column holds a change (the file was added on purpose, for
+        example by impact-update-setup); Untracked for '??'.
+    #>
+    param([string[]]$Lines = @())
+    $entries = @()
+    foreach ($line in $Lines) {
+        $text = ([string]$line).TrimEnd("`r")
+        if ($text.Length -lt 4 -or $text[2] -ne ' ') { continue }
+        $index = [string]$text[0]; $work = [string]$text[1]
+        $rest = $text.Substring(3)
+        $orig = $null
+        if ($index -match '[RC]') {
+            # 'old -> new': each side may be quoted; a quoted side never contains ' -> '
+            # outside its quotes in a way that matters here, because git escapes quotes.
+            $m = [regex]::Match($rest, '^(".*?(?<!\\)"|.+?) -> (.+)$')
+            if ($m.Success) { $orig = ConvertFrom-GitQuotedPath -Text $m.Groups[1].Value; $rest = $m.Groups[2].Value }
+        }
+        $entries += @{
+            Index = $index; Work = $work; Path = (ConvertFrom-GitQuotedPath -Text $rest); OrigPath = $orig; Line = $text
+            Staged = ($index -ne ' ' -and $index -ne '?'); Untracked = ($index -eq '?' -and $work -eq '?')
+        }
+    }
+    return $entries
+}
+
+function Get-ImpactPickedCommitCommand {
+    <#
+    .SYNOPSIS
+        The shell command (REMOTE, run on the workstation) that commits only the picked
+        files of the Stop dialog.
+    .DESCRIPTION
+        The paths and the message travel in base64 (only A-Z a-z 0-9 + / =), so no
+        character of a file name or message can break the quoting. The paths are a list
+        separated by NUL bytes, read by git with --pathspec-from-file and
+        --pathspec-file-nul; --literal-pathspecs makes git take each one as a plain name
+        (no patterns). 'git add -A' stages the picked files (new, changed or deleted);
+        'git commit --only' commits exactly them and leaves every other staged change
+        staged. When the picked files hold no change, the marker
+        __IMPACT_NOTHING_TO_COMMIT__ is printed instead.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoPath,
+        [Parameter(Mandatory)][string]$Message,
+        [Parameter(Mandatory)][string[]]$Paths,
+        [string]$IdentityPart = ''
+    )
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $pathsB64 = [Convert]::ToBase64String($utf8.GetBytes(($Paths -join "`0") + "`0"))
+    $msgB64 = [Convert]::ToBase64String($utf8.GetBytes($Message))
+    $repo = ConvertTo-PosixShellLiteral -Value $RepoPath
+    return ("cd $repo && p=`$(mktemp) && m=`$(mktemp) && trap 'rm -f `"`$p`" `"`$m`"' EXIT && " +
+        "printf '%s' '$pathsB64' | base64 -d > `"`$p`" && printf '%s' '$msgB64' | base64 -d > `"`$m`" && " +
+        "git --literal-pathspecs add -A --pathspec-from-file=`"`$p`" --pathspec-file-nul && " +
+        "if xargs -0 git --literal-pathspecs diff --cached --quiet HEAD -- < `"`$p`" 2>/dev/null; then echo __IMPACT_NOTHING_TO_COMMIT__; " +
+        "else git --literal-pathspecs ${IdentityPart}commit --only -F `"`$m`" --pathspec-from-file=`"`$p`" --pathspec-file-nul; fi")
+}
+
 function Show-GitCommitDialog {
+    <#
+    .SYNOPSIS
+        The window "Git Changes Detected" at Stop: the files git lists, each with a tick
+        box, a commit message and "Push to origin after commit".
+    .DESCRIPTION
+        Only the ticked files are committed. Files that are already staged (for example the
+        docker_setup files of impact-update-setup) start ticked, all others unticked; new
+        files that git does not track yet are marked, because they can hold a password or a
+        token. Skip is the default button (Enter), and the push box starts unticked.
+    .OUTPUTS
+        $null for Skip, else @{ Message; Push; Paths = <the picked paths, old names of
+        renamed files included> }.
+    #>
     param([string]$ChangesText)
     if ($script:NonInteractive) {
         Write-Log 'NonInteractive: skipping git commit dialog.' 'Info'
         return $null
     }
     Write-Log 'Prompting user to commit/push git changes.' 'Info'
-    $form = New-Object System.Windows.Forms.Form -Property @{ Text='Git Changes Detected'; Size=New-Object System.Drawing.Size(640,540); FormBorderStyle='FixedDialog'; MaximizeBox=$false }
+    $entries = @(ConvertFrom-GitStatusLines -Lines @(([string]$ChangesText) -split "`r?`n"))
+    $form = New-Object System.Windows.Forms.Form -Property @{ Text='Git Changes Detected'; Size=New-Object System.Drawing.Size(640,580); FormBorderStyle='FixedDialog'; MaximizeBox=$false }
     Set-FormCenterOnCurrentScreen -Form $form
     Apply-ThemeToForm -Form $form
 
-    $lbl = New-Object System.Windows.Forms.Label -Property @{ Text='Uncommitted changes detected. Review and commit?'; Location=New-Object System.Drawing.Point(14,12); Size=New-Object System.Drawing.Size(600,22) }
+    $lbl = New-Object System.Windows.Forms.Label -Property @{ Text="Tick the files to commit. Files marked 'new' are not tracked by git yet: tick them only when they belong on GitHub (never a password, a token or personal data)."; Location=New-Object System.Drawing.Point(14,12); Size=New-Object System.Drawing.Size(600,40) }
     Style-Label -Label $lbl -Style ([System.Drawing.FontStyle]::Bold)
     $form.Controls.Add($lbl)
 
-    # Git gives us the file list with LF line breaks, but a WinForms TextBox only
-    # starts a new line at CRLF. Without this conversion all files ran together on
-    # one line and the user could not review what 'git add -A' will commit.
-    # WordWrap off + horizontal scroll bar: one file per row even for long paths.
-    $changesForDisplay = ([string]$ChangesText) -replace "`r?`n", "`r`n"
-    $txtChanges = New-Object System.Windows.Forms.TextBox -Property @{ Location=New-Object System.Drawing.Point(14,40); Size=New-Object System.Drawing.Size(600,310); Multiline=$true; ScrollBars='Both'; WordWrap=$false; ReadOnly=$true; Font=New-Object System.Drawing.Font('Consolas',9); Text=$changesForDisplay }
-    Style-TextBox -TextBox $txtChanges
-    $txtChanges.BackColor = $script:ThemePalette.Panel
-    $txtChanges.Font = New-Object System.Drawing.Font('Consolas',9,[System.Drawing.FontStyle]::Regular)
-    $form.Controls.Add($txtChanges)
+    # One line per file, with a tick box. The text is git's status line (two letters and
+    # the name); 'new' marks a file that git does not track.
+    $list = New-Object System.Windows.Forms.CheckedListBox -Property @{ Location=New-Object System.Drawing.Point(14,58); Size=New-Object System.Drawing.Size(600,280); CheckOnClick=$true; HorizontalScrollbar=$true }
+    $list.Font = New-Object System.Drawing.Font('Consolas',9,[System.Drawing.FontStyle]::Regular)
+    $list.BackColor = $script:ThemePalette.Panel
+    $list.ForeColor = $script:ThemePalette.Text
+    foreach ($entry in $entries) {
+        $text = if ($entry.Untracked) { "$($entry.Line)   (new)" } else { $entry.Line }
+        [void]$list.Items.Add($text, [bool]$entry.Staged)
+    }
+    $form.Controls.Add($list)
 
-    $lblMsg = New-Object System.Windows.Forms.Label -Property @{ Text='Commit message:'; Location=New-Object System.Drawing.Point(14,360); Size=New-Object System.Drawing.Size(200,22) }
+    $btnAll = New-Object System.Windows.Forms.Button -Property @{ Text='Tick all'; Location=New-Object System.Drawing.Point(14,344); Size=New-Object System.Drawing.Size(100,28) }
+    $btnNone = New-Object System.Windows.Forms.Button -Property @{ Text='Untick all'; Location=New-Object System.Drawing.Point(124,344); Size=New-Object System.Drawing.Size(100,28) }
+    Style-Button -Button $btnAll -Variant 'secondary'
+    Style-Button -Button $btnNone -Variant 'secondary'
+    $btnAll.Add_Click({ for ($k = 0; $k -lt $list.Items.Count; $k++) { $list.SetItemChecked($k, $true) } })
+    $btnNone.Add_Click({ for ($k = 0; $k -lt $list.Items.Count; $k++) { $list.SetItemChecked($k, $false) } })
+    $form.Controls.Add($btnAll); $form.Controls.Add($btnNone)
+
+    $lblMsg = New-Object System.Windows.Forms.Label -Property @{ Text='Commit message:'; Location=New-Object System.Drawing.Point(14,384); Size=New-Object System.Drawing.Size(200,22) }
     Style-Label -Label $lblMsg
     $form.Controls.Add($lblMsg)
 
-    $txtMsg = New-Object System.Windows.Forms.TextBox -Property @{ Location=New-Object System.Drawing.Point(14,385); Size=New-Object System.Drawing.Size(600,26) }
+    $txtMsg = New-Object System.Windows.Forms.TextBox -Property @{ Location=New-Object System.Drawing.Point(14,409); Size=New-Object System.Drawing.Size(600,26) }
     Style-TextBox -TextBox $txtMsg
     $form.Controls.Add($txtMsg)
 
-    $chkPush = New-Object System.Windows.Forms.CheckBox -Property @{ Text='Push to origin after commit'; Location=New-Object System.Drawing.Point(14,420); Size=New-Object System.Drawing.Size(280,24); Checked=$true }
+    $chkPush = New-Object System.Windows.Forms.CheckBox -Property @{ Text='Push to origin after commit'; Location=New-Object System.Drawing.Point(14,444); Size=New-Object System.Drawing.Size(280,24); Checked=$false }
     Style-CheckBox -CheckBox $chkPush
     $form.Controls.Add($chkPush)
 
-    $btnOk = New-Object System.Windows.Forms.Button -Property @{ Text='Commit'; Location=New-Object System.Drawing.Point(360,460); Size=New-Object System.Drawing.Size(110,36) }
-    $btnCancel = New-Object System.Windows.Forms.Button -Property @{ Text='Skip'; Location=New-Object System.Drawing.Point(504,460); Size=New-Object System.Drawing.Size(110,36); DialogResult=[System.Windows.Forms.DialogResult]::Cancel }
+    $btnOk = New-Object System.Windows.Forms.Button -Property @{ Text='Commit'; Location=New-Object System.Drawing.Point(360,490); Size=New-Object System.Drawing.Size(110,36) }
+    $btnCancel = New-Object System.Windows.Forms.Button -Property @{ Text='Skip'; Location=New-Object System.Drawing.Point(504,490); Size=New-Object System.Drawing.Size(110,36); DialogResult=[System.Windows.Forms.DialogResult]::Cancel }
     Style-Button -Button $btnOk -Variant 'primary'
     Style-Button -Button $btnCancel -Variant 'secondary'
-    $btnOk.Add_Click({ if (-not $txtMsg.Text.Trim()) { [System.Windows.Forms.MessageBox]::Show('Enter a commit message.','Message required','OK','Warning') | Out-Null; return }; $form.DialogResult=[System.Windows.Forms.DialogResult]::OK; $form.Close() })
-    $form.AcceptButton=$btnOk; $form.CancelButton=$btnCancel; $form.Controls.Add($btnOk); $form.Controls.Add($btnCancel)
+    $btnOk.Add_Click({
+        if ($list.CheckedIndices.Count -eq 0) { [System.Windows.Forms.MessageBox]::Show('Tick at least one file, or press Skip.','No file ticked','OK','Warning') | Out-Null; return }
+        if (-not $txtMsg.Text.Trim()) { [System.Windows.Forms.MessageBox]::Show('Enter a commit message.','Message required','OK','Warning') | Out-Null; return }
+        $form.DialogResult=[System.Windows.Forms.DialogResult]::OK; $form.Close()
+    })
+    # Skip is the default button: Enter never commits by accident.
+    $form.AcceptButton=$btnCancel; $form.CancelButton=$btnCancel; $form.Controls.Add($btnOk); $form.Controls.Add($btnCancel)
     $result = $form.ShowDialog()
     if ($result -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
-    return @{ Message=$txtMsg.Text.Trim(); Push=$chkPush.Checked }
+    $paths = @()
+    foreach ($k in $list.CheckedIndices) {
+        $entry = $entries[[int]$k]
+        $paths += $entry.Path
+        if ($entry.OrigPath) { $paths += $entry.OrigPath }
+    }
+    return @{ Message=$txtMsg.Text.Trim(); Push=$chkPush.Checked; Paths=$paths }
 }
 
 function Invoke-GitPushWithImpactKey {
@@ -1662,6 +1770,7 @@ function Invoke-GitChangeDetection {
     }
 
     $doCommit = $false
+    $pickedPaths = @()   # the files ticked in the Stop dialog (empty: every file)
     $doPush = $false
     $msg = ''
     # Text for a successful push; changed below when only older commits are pushed.
@@ -1686,6 +1795,9 @@ function Invoke-GitChangeDetection {
             $doCommit = $true
             $msg = [string]$dialogResult.Message
             $doPush = [bool]$dialogResult.Push
+            # The files ticked in the dialog. Without a list (an older caller) every file
+            # git lists is committed, as before.
+            if ($dialogResult.ContainsKey('Paths') -and @($dialogResult.Paths).Count -gt 0) { $pickedPaths = @($dialogResult.Paths) }
         } else {
             Write-Log 'User skipped git commit/push.' 'Info'
             # Skipping the new changes should not also hide commits that were made
@@ -1735,6 +1847,8 @@ function Invoke-GitChangeDetection {
                 # German) wording.
                 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($msg))
                 $commitCmd = "cd $(ConvertTo-PosixShellLiteral -Value $RepoPath) && git add -A && if git diff --cached --quiet; then echo __IMPACT_NOTHING_TO_COMMIT__; else printf '%s' '$b64' | base64 -d | git ${idPart}commit -F -; fi"
+                # Only the ticked files (Show-GitCommitDialog).
+                if ($pickedPaths) { $commitCmd = Get-ImpactPickedCommitCommand -RepoPath $RepoPath -Message $msg -Paths $pickedPaths -IdentityPart $idPart }
                 $global:LASTEXITCODE = 0
                 $commitOut = & ssh -n -i $State.Paths.SshPrivate -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o ConnectTimeout=15 -o BatchMode=yes (Get-RemoteHostString -State $State) $commitCmd 2>&1
                 $commitCode = $LASTEXITCODE
@@ -1747,16 +1861,21 @@ function Invoke-GitChangeDetection {
                     # Each step's exit code is checked; before, failures were ignored
                     # and the log said "completed" anyway.
                     $global:LASTEXITCODE = 0
-                    $commitOut = @(git add -A 2>&1)
+                    # Only the ticked files when the dialog gave a list: each name is
+                    # passed as one argument and taken literally (--literal-pathspecs);
+                    # '--' is quoted so that PowerShell hands it on in every case and a
+                    # name that starts with '-' is never read as an option;
+                    # 'commit --only' leaves every other staged change staged.
+                    $commitOut = if ($pickedPaths) { @(git --literal-pathspecs add -A '--' @pickedPaths 2>&1) } else { @(git add -A 2>&1) }
                     $commitCode = $LASTEXITCODE
                     if ($commitCode -eq 0) {
                         $global:LASTEXITCODE = 0
-                        $null = git diff --cached --quiet 2>&1
+                        if ($pickedPaths) { $null = git --literal-pathspecs diff --cached --quiet HEAD '--' @pickedPaths 2>&1 } else { $null = git diff --cached --quiet 2>&1 }
                         if ($LASTEXITCODE -eq 0) {
                             $nothingToCommit = $true
                         } else {
                             $global:LASTEXITCODE = 0
-                            $commitOut = @(git @idArgs commit -m $msg 2>&1)
+                            $commitOut = if ($pickedPaths) { @(git --literal-pathspecs @idArgs commit --only -m $msg '--' @pickedPaths 2>&1) } else { @(git @idArgs commit -m $msg 2>&1) }
                             $commitCode = $LASTEXITCODE
                         }
                     }
@@ -6621,12 +6740,22 @@ function Get-ContainerGitSshCommand {
                 (or is missing entirely), which made 'git pull' fail with
                 "Host key verification failed".
              Prints KEY_FIXED at the end so the caller can confirm it ran.
+             -Remote (version 2.1, REMOTE): the image's own start-up (docker_setup version
+             2, git-identity.sh) has already copied the key with the right owner, stored
+             GitHub's published host keys and set git's SSH command. The command then only
+             checks that result and writes nothing: no key scan (whose keys SSH would use
+             under 'ssh -F' or a person's own HostKeyAlias), no change of owners, nothing
+             in a mounted .ssh folder. LOCAL keeps the steps below unchanged (LOCAL
+             guarantee, spec 7.7), also for images of an older docker_setup.
+             The docker_setup tests (tests/docker_setup/run-tests.sh) read the lines of
+             $remoteSteps from this file and run them against the real image.
 #>
 function Get-ContainerSshSetupCommand {
     param(
         [Parameter(Mandatory)][string]$UserName,
         [string]$ContainerUid = '1000',
-        [string]$ContainerGid = '1000'
+        [string]$ContainerGid = '1000',
+        [switch]$Remote
     )
     $sshDir    = '/home/rstudio/.ssh'
     $keySource = "/keys/id_ed25519_$UserName"
@@ -6650,6 +6779,12 @@ function Get-ContainerSshSetupCommand {
         "chown -R $owner $sshDir",
         "echo KEY_FIXED"
     )
+    $remoteSteps = @(
+        "test -f $keyTarget",
+        "test -s $knownHost",
+        "echo KEY_FIXED"
+    )
+    if ($Remote) { return ($remoteSteps -join ' && ') }
     return ($steps -join ' && ')
 }
 
@@ -7491,7 +7626,6 @@ Export-ModuleMember -Function @(
     # Remote SSH
     'Test-RemoteSSHKeyFiles'
     'Get-SshFailureKind'
-    'ConvertTo-RemoteRepoList'
     'Get-ContainerRuntimeInfo'
     # Port helpers
     'Get-NextAvailablePort'
@@ -7582,6 +7716,9 @@ Export-ModuleMember -Function @(
     'Test-ImpactPortTakenError'
     'Set-ImpactPublishPort'
     'Invoke-ImpactDockerRun'
+    'ConvertFrom-GitQuotedPath'
+    'ConvertFrom-GitStatusLines'
+    'Get-ImpactPickedCommitCommand'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'

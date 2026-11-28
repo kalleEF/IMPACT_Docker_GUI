@@ -571,7 +571,7 @@ fi; true; } && echo KNOWN_HOSTS_OK
 
     if (-not $remoteDockerCliExists) {
         [System.Windows.Forms.MessageBox]::Show(
-            "Docker Engine is not installed on the remote workstation ($remoteIp).`n`nInstall it on the remote host with:`n  sudo apt-get update`n  sudo apt-get install docker-ce docker-ce-cli containerd.io`n`nSee https://docs.docker.com/engine/install/ for details.",
+            "Docker Engine is not installed on the workstation ($remoteIp), or your account cannot find it.`n`nPlease tell $adminContact.",
             'Docker Engine Missing (Remote)', 'OK', 'Error') | Out-Null
         return $false
     }
@@ -2604,7 +2604,9 @@ function Show-ContainerManager {
         #    ssh-keyscan inside the container, so 'git pull' does not depend on
         #    the host's known_hosts having a github.com entry.
         # The command prints KEY_FIXED only when every key step succeeded (F49).
-        $fixKeyCmd = Get-ContainerSshSetupCommand -UserName $State.UserName -ContainerUid $containerUid -ContainerGid $containerGid
+        # REMOTE (docker_setup version 2): only a check of what the image's start-up did;
+        # nothing is scanned or written (see Get-ContainerSshSetupCommand -Remote).
+        $fixKeyCmd = Get-ContainerSshSetupCommand -UserName $State.UserName -ContainerUid $containerUid -ContainerGid $containerGid -Remote:($State.ContainerLocation -ne 'LOCAL')
         # F88: run as root explicitly. Copying into /home/rstudio and chown need root, and
         # the image's default user could change in the future.
         $fixCtx = (Get-DockerContextArgs -State $State) + @('exec', '--user', 'root', $State.ContainerName, 'sh', '-c', $fixKeyCmd)
