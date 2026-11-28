@@ -27,6 +27,11 @@ BeforeAll {
     $script:savedImpactLogDisable = $env:IMPACT_LOG_DISABLE
     $script:testRunLogFile = Join-Path ([System.IO.Path]::GetTempPath()) "impact_unit_tests_$([guid]::NewGuid().ToString('N').Substring(0,8)).log"
     $env:IMPACT_LOG_FILE = $script:testRunLogFile
+    # The same for the settings file of the PC (~/.impact_gui/settings.json, see
+    # Get-ImpactSettingsPath): no test reads or writes the real one.
+    $script:savedImpactSettingsFile = $env:IMPACT_SETTINGS_FILE
+    $script:testRunSettingsFile = Join-Path ([System.IO.Path]::GetTempPath()) "impact_unit_tests_settings_$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
+    $env:IMPACT_SETTINGS_FILE = $script:testRunSettingsFile
 
     # Import the module under test
     $modulePath = Join-Path $PSScriptRoot '..' 'current_version' 'IMPACT_Docker_GUI.psm1'
@@ -41,6 +46,8 @@ AfterAll {
     # remove the temp log file (and its rotated copy, if a test made one).
     $env:IMPACT_LOG_FILE = $script:savedImpactLogFile
     $env:IMPACT_LOG_DISABLE = $script:savedImpactLogDisable
+    $env:IMPACT_SETTINGS_FILE = $script:savedImpactSettingsFile
+    Remove-Item -LiteralPath $script:testRunSettingsFile, "$($script:testRunSettingsFile).lock" -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $script:testRunLogFile -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath "$($script:testRunLogFile).1" -Force -ErrorAction SilentlyContinue
 }
@@ -4123,5 +4130,152 @@ Describe 'Workstation paths and the remote target come from one function each' -
             }
         }
         @($offending) | Should -BeNullOrEmpty -Because 'the remote target must come from New-RemoteHostString'
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Files on the PC: ~/.impact_gui/settings.json (spec 7.5)
+#  Every test uses its own file through IMPACT_SETTINGS_FILE, so the real file of
+#  the PC is never read or written.
+# ═══════════════════════════════════════════════════════════════════════════════
+Describe 'Settings file on the PC (settings.json)' -Tag Unit {
+    BeforeEach {
+        $script:settingsBefore = $env:IMPACT_SETTINGS_FILE
+        $script:settingsDir = Join-Path $TestDrive ("settings-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $env:IMPACT_SETTINGS_FILE = Join-Path $script:settingsDir 'settings.json'
+    }
+
+    AfterEach {
+        # Back to the test-run file of the top-level BeforeAll (never the real file).
+        $env:IMPACT_SETTINGS_FILE = $script:settingsBefore
+    }
+
+    It 'Gives empty defaults when there is no file' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $s = Get-ImpactSettings
+            $s['LastUserName'] | Should -BeNullOrEmpty
+            $s['Workstations'].Count | Should -Be 0
+        }
+    }
+
+    It 'Remembers the user name and a workstation with its account, with a format number' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Save-ImpactSettings -UserName 'alice' | Should -BeTrue
+            Save-ImpactSettings -Address '192.0.2.10' -Account 'shared-account' | Should -BeTrue
+            $s = Get-ImpactSettings
+            $s['LastUserName'] | Should -BeExactly 'alice'
+            $s['Workstations']['192.0.2.10']['Account'] | Should -BeExactly 'shared-account'
+            $s['Workstations']['192.0.2.10']['LastUsedUtc'] | Should -Not -BeNullOrEmpty
+            $text = Get-Content -Raw -LiteralPath $env:IMPACT_SETTINGS_FILE
+            ($text | ConvertFrom-Json).FormatVersion | Should -Be 1
+            $text | Should -Not -Match '(?i)password'
+        }
+    }
+
+    It 'Keeps the other values when one value is saved' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Save-ImpactSettings -UserName 'alice' | Out-Null
+            Save-ImpactSettings -Address '192.0.2.10' -Account 'shared-account' | Out-Null
+            Save-ImpactSettings -Address '192.0.2.20' -Account 'other-account' | Out-Null
+            $s = Get-ImpactSettings
+            $s['LastUserName'] | Should -BeExactly 'alice'
+            $s['Workstations'].Keys | Should -HaveCount 2
+            $s['Workstations']['192.0.2.10']['Account'] | Should -BeExactly 'shared-account'
+        }
+    }
+
+    It 'Leaves no temporary file behind' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Save-ImpactSettings -UserName 'alice' | Out-Null
+            $names = @(Get-ChildItem -LiteralPath (Split-Path $env:IMPACT_SETTINGS_FILE) -Force | ForEach-Object Name | Sort-Object)
+            $names | Should -Be @('settings.json', 'settings.json.lock')
+        }
+    }
+
+    It 'Sets an unreadable file aside and starts again' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            New-Item -ItemType Directory -Path (Split-Path $env:IMPACT_SETTINGS_FILE) -Force | Out-Null
+            Set-Content -LiteralPath $env:IMPACT_SETTINGS_FILE -Value 'this is { not json'
+            (Get-ImpactSettings)['LastUserName'] | Should -BeNullOrEmpty
+            @(Get-ChildItem -LiteralPath (Split-Path $env:IMPACT_SETTINGS_FILE) -Filter 'settings.json.unreadable-*').Count | Should -Be 1
+            Save-ImpactSettings -UserName 'alice' | Should -BeTrue
+            (Get-ImpactSettings)['LastUserName'] | Should -BeExactly 'alice'
+        }
+    }
+
+    It 'Never changes a file written by a newer version' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            New-Item -ItemType Directory -Path (Split-Path $env:IMPACT_SETTINGS_FILE) -Force | Out-Null
+            $newer = '{"FormatVersion": 99, "LastUserName": "from-newer"}'
+            Set-Content -LiteralPath $env:IMPACT_SETTINGS_FILE -Value $newer -NoNewline
+            Save-ImpactSettings -UserName 'alice' | Should -BeFalse
+            Get-Content -Raw -LiteralPath $env:IMPACT_SETTINGS_FILE | Should -BeExactly $newer
+            (Get-ImpactSettings)['NewerFormat'] | Should -BeTrue
+        }
+    }
+
+    It 'Waits for a lock held by another window and gives up without writing' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            New-Item -ItemType Directory -Path (Split-Path $env:IMPACT_SETTINGS_FILE) -Force | Out-Null
+            $held = [System.IO.File]::Open("$($env:IMPACT_SETTINGS_FILE).lock", [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            try {
+                { Invoke-WithImpactFileLock -Path $env:IMPACT_SETTINGS_FILE -TimeoutMs 300 -Action { 'ran' } } |
+                    Should -Throw -ExpectedMessage '*in use by another IMPACT window*'
+                Test-Path -LiteralPath $env:IMPACT_SETTINGS_FILE | Should -BeFalse
+            } finally {
+                $held.Dispose()
+            }
+            Invoke-WithImpactFileLock -Path $env:IMPACT_SETTINGS_FILE -TimeoutMs 300 -Action { 'ran' } | Should -BeExactly 'ran'
+        }
+    }
+}
+
+Describe 'Get-ImpactWorkstationPrefill (address in the location dialog)' -Tag Unit {
+    BeforeEach {
+        $script:settingsBefore = $env:IMPACT_SETTINGS_FILE
+        $script:prefillDir = Join-Path $TestDrive ("prefill-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:prefillDir -Force | Out-Null
+        $env:IMPACT_SETTINGS_FILE = Join-Path $script:prefillDir 'settings.json'
+        $script:envFile = Join-Path $script:prefillDir '.env'
+    }
+
+    AfterEach {
+        # Back to the test-run file of the top-level BeforeAll (never the real file).
+        $env:IMPACT_SETTINGS_FILE = $script:settingsBefore
+    }
+
+    It 'Takes WORKSTATION_IP from the .env file when the settings file has no workstation' {
+        Set-Content -LiteralPath $script:envFile -Value 'WORKSTATION_IP=192.0.2.30  # lab PC'
+        $envFile = $script:envFile
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ EnvFile = $envFile } {
+            param($EnvFile)
+            $p = Get-ImpactWorkstationPrefill -EnvPaths @($EnvFile)
+            $p.Address | Should -BeExactly '192.0.2.30'
+            $p.Source  | Should -BeExactly '.env'
+        }
+    }
+
+    It 'Prefers the workstation used last on this PC over the .env file' {
+        Set-Content -LiteralPath $script:envFile -Value 'WORKSTATION_IP=192.0.2.30'
+        $envFile = $script:envFile
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ EnvFile = $envFile } {
+            param($EnvFile)
+            Save-ImpactSettings -Address '192.0.2.10' -Account 'shared-account' | Out-Null
+            Start-Sleep -Milliseconds 20
+            Save-ImpactSettings -Address '192.0.2.20' -Account 'other-account' | Out-Null
+            $p = Get-ImpactWorkstationPrefill -EnvPaths @($EnvFile)
+            $p.Address | Should -BeExactly '192.0.2.20'
+            $p.Account | Should -BeExactly 'other-account'
+            $p.Source  | Should -BeExactly 'settings'
+        }
+    }
+
+    It 'Gives nothing when neither file has an address' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $p = Get-ImpactWorkstationPrefill -EnvPaths @()
+            $p.Address | Should -BeNullOrEmpty
+            $p.Source  | Should -BeNullOrEmpty
+        }
     }
 }

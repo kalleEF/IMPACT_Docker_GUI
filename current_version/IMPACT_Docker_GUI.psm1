@@ -2367,8 +2367,14 @@ function Show-CredentialDialog {
     $form.Controls.Add($labelUser)
     $textUser = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(170,218); Size = New-Object System.Drawing.Size(330,26) }
     Style-TextBox -TextBox $textUser
-    # Pre-fill with what was entered earlier (when coming back with "Back").
-    if ($State.UserName) { $textUser.Text = [string]$State.UserName }
+    # Pre-fill with what was entered earlier (when coming back with "Back"), otherwise
+    # with the name of the last session on this PC (settings file, see Get-ImpactSettings).
+    if ($State.UserName) {
+        $textUser.Text = [string]$State.UserName
+    } else {
+        $lastUserName = (Get-ImpactSettings)['LastUserName']
+        if ($lastUserName) { $textUser.Text = [string]$lastUserName }
+    }
     $form.Controls.Add($textUser)
 
     $labelPass = New-Object System.Windows.Forms.Label -Property @{ Text = 'RStudio password'; Location = New-Object System.Drawing.Point(14,255); Size = New-Object System.Drawing.Size(150,22) }
@@ -2462,6 +2468,8 @@ function Show-CredentialDialog {
 
     $State.UserName = $accepted.UserName
     $State.Password = $textPass.Text
+    # Remember the name for the next session (the password is never stored here).
+    [void](Save-ImpactSettings -UserName $State.UserName)
 
     Write-Log "Credentials collected for user $($State.UserName)" 'Info'
     return 'next'
@@ -3526,6 +3534,288 @@ function Get-DotEnvValue {
     return $null
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  Files on the PC: ~/.impact_gui/settings.json
+#  The last GitHub user name and, per workstation address, the account, the time
+#  of the last use and the remembered ports. Never a password and never a key.
+# ══════════════════════════════════════════════════════════════════════════════
+
+# The format number of the files that these functions write. A file with a higher
+# number was written by a newer version of IMPACT; it is read as empty and never
+# overwritten, so that the newer version keeps its data.
+$script:ImpactFileFormatVersion = 1
+
+function Get-ImpactSettingsPath {
+    <#
+    .SYNOPSIS
+        The path of the settings file: ~/.impact_gui/settings.json.
+    .DESCRIPTION
+        The environment variable IMPACT_SETTINGS_FILE replaces the path (the tests use
+        it, so that they never touch the real file), in the same way as IMPACT_LOG_FILE
+        does for the log.
+    #>
+    if ($env:IMPACT_SETTINGS_FILE) { return $env:IMPACT_SETTINGS_FILE }
+    return (Join-Path (Join-Path $HOME '.impact_gui') 'settings.json')
+}
+
+function Invoke-WithImpactFileLock {
+    <#
+    .SYNOPSIS
+        Runs a script block while this process holds the lock of a file.
+    .DESCRIPTION
+        The lock is a second file next to the data file, '<file>.lock', opened with
+        FileShare.None: as long as one GUI window holds it, another window cannot open it
+        and waits (every 100 ms, at most TimeoutMs). So two windows never read, change and
+        write the same file at the same time. The lock file stays; it is empty.
+        Returns the output of the script block. Throws when the lock cannot be taken in time.
+    .PARAMETER Path
+        The data file whose lock is taken.
+    .PARAMETER Action
+        The script block to run while the lock is held.
+    .PARAMETER TimeoutMs
+        How long to wait for the lock, in milliseconds (default 5000).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [int]$TimeoutMs = 5000
+    )
+    $folder = Split-Path -Parent $Path
+    if ($folder -and -not (Test-Path -LiteralPath $folder)) {
+        New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    }
+    $lockPath = "$Path.lock"
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    $lock = $null
+    while (-not $lock) {
+        try {
+            $lock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch [System.IO.IOException] {
+            # Another window holds the lock: wait a moment and try again, until the deadline.
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw "The file $Path is in use by another IMPACT window (no lock within $TimeoutMs ms)."
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    try {
+        return (& $Action)
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+function Read-ImpactJsonFile {
+    <#
+    .SYNOPSIS
+        Reads a JSON file of IMPACT on the PC and returns its content as a hashtable.
+    .DESCRIPTION
+        Returns $null when the file does not exist.
+        A file that cannot be read as JSON, or that carries no usable format number, is
+        set aside: it is renamed to '<file>.unreadable-<UTC time>' (kept for a look by the
+        administrator) and $null is returned, so the caller starts with an empty file.
+        A file with a higher format number than this version writes is left in place and
+        $null is returned with a warning in the log; the result has the key
+        'NewerFormat' = $true in that case, so that a caller does not overwrite it.
+    .PARAMETER Path
+        The JSON file.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $data = $null
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+        $data = $text | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    } catch {
+        $data = $null
+    }
+    $version = 0
+    if ($data -is [hashtable] -and $data.ContainsKey('FormatVersion')) {
+        [void][int]::TryParse([string]$data['FormatVersion'], [ref]$version)
+    }
+    if ($version -gt $script:ImpactFileFormatVersion) {
+        Write-Log "The file $Path was written by a newer version of IMPACT (format $version); it is not changed." 'Warn'
+        return @{ NewerFormat = $true }
+    }
+    if ($version -lt 1) {
+        $aside = '{0}.unreadable-{1}' -f $Path, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+        try {
+            Move-Item -LiteralPath $Path -Destination $aside -Force -ErrorAction Stop
+            Write-Log "The file $Path could not be read; it was set aside as $aside and is replaced." 'Warn'
+        } catch {
+            Write-Log "The file $Path could not be read and could not be set aside: $($_.Exception.Message)" 'Warn'
+        }
+        return $null
+    }
+    return $data
+}
+
+function Write-ImpactJsonFile {
+    <#
+    .SYNOPSIS
+        Writes a hashtable as a JSON file of IMPACT on the PC, in one step.
+    .DESCRIPTION
+        Sets the format number, writes the text to a temporary file in the same folder
+        ('<file>.tmp-<random>') and then puts that file in the place of the old one. A
+        reader therefore sees either the old or the new file, never a half-written one.
+        The caller holds the lock (Invoke-WithImpactFileLock).
+    .PARAMETER Path
+        The JSON file.
+    .PARAMETER Data
+        The content.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][hashtable]$Data
+    )
+    $Data['FormatVersion'] = $script:ImpactFileFormatVersion
+    $json = $Data | ConvertTo-Json -Depth 6
+    $temp = '{0}.tmp-{1}' -f $Path, ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        [System.IO.File]::WriteAllText($temp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        # The third argument: replace an existing file.
+        [System.IO.File]::Move($temp, $Path, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Get-ImpactSettings {
+    <#
+    .SYNOPSIS
+        The content of the settings file, completed with defaults.
+    .DESCRIPTION
+        Returns a hashtable with:
+          LastUserName   the GitHub user name of the last session ($null at first)
+          Workstations   per workstation address a hashtable with Account, LastUsedUtc
+                         (ISO 8601 text) and Ports (a list, filled by later versions)
+          NewerFormat    $true when the file was written by a newer IMPACT version
+        A missing or unreadable file gives the defaults (see Read-ImpactJsonFile).
+        Never throws: any problem is logged and gives the defaults.
+    #>
+    $settings = @{ LastUserName = $null; Workstations = @{}; NewerFormat = $false }
+    try {
+        $data = Read-ImpactJsonFile -Path (Get-ImpactSettingsPath)
+        if ($data -and $data['NewerFormat']) { $settings['NewerFormat'] = $true; return $settings }
+        if ($data) {
+            if ($data['LastUserName'] -is [string]) { $settings['LastUserName'] = $data['LastUserName'] }
+            if ($data['Workstations'] -is [hashtable]) {
+                foreach ($address in @($data['Workstations'].Keys)) {
+                    $entry = $data['Workstations'][$address]
+                    if ($entry -isnot [hashtable]) { continue }
+                    $settings['Workstations'][$address] = @{
+                        Account     = if ($entry['Account'] -is [string]) { $entry['Account'] } else { $null }
+                        # ConvertFrom-Json turns a date text into a [datetime] by itself;
+                        # both forms are kept as the same ISO 8601 text in UTC.
+                        LastUsedUtc = if ($entry['LastUsedUtc'] -is [datetime]) { $entry['LastUsedUtc'].ToUniversalTime().ToString('o') }
+                                      elseif ($entry['LastUsedUtc'] -is [string]) { $entry['LastUsedUtc'] } else { $null }
+                        Ports       = @($entry['Ports'] | Where-Object { $_ -ne $null })
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-Log "The settings file could not be read: $($_.Exception.Message)" 'Warn'
+    }
+    return $settings
+}
+
+function Save-ImpactSettings {
+    <#
+    .SYNOPSIS
+        Stores the last GitHub user name and/or one workstation in the settings file.
+    .DESCRIPTION
+        Takes the lock, reads the file, changes only the values that are given, and writes
+        the file in one step. Values of other workstations stay as they are.
+        Returns $true when the file was written, $false otherwise (the reason is in the
+        log). Never throws: the settings file is a convenience, and a problem with it must
+        not stop a session.
+    .PARAMETER UserName
+        The GitHub user name to remember.
+    .PARAMETER Address
+        The workstation address; with -Account.
+    .PARAMETER Account
+        The account on that workstation.
+    .EXAMPLE
+        Save-ImpactSettings -UserName 'alice'
+        Save-ImpactSettings -Address '192.0.2.10' -Account 'shared-account'
+    #>
+    param(
+        [string]$UserName,
+        [string]$Address,
+        [string]$Account
+    )
+    # The values are copied into variables with their own names: the script block below
+    # runs inside Invoke-WithImpactFileLock and finds them there through PowerShell's
+    # scope rules (it has no parameters of its own).
+    $settingsFile = Get-ImpactSettingsPath
+    $newUserName  = $UserName
+    $newAddress   = $Address
+    $newAccount   = $Account
+    try {
+        return [bool](Invoke-WithImpactFileLock -Path $settingsFile -Action {
+            $current = Get-ImpactSettings
+            if ($current['NewerFormat']) {
+                Write-Log "The settings file $settingsFile belongs to a newer version of IMPACT; nothing was saved." 'Warn'
+                return $false
+            }
+            $data = @{ LastUserName = $current['LastUserName']; Workstations = $current['Workstations'] }
+            if ($newUserName) { $data['LastUserName'] = $newUserName }
+            if ($newAddress) {
+                $entry = $data['Workstations'][$newAddress]
+                if (-not $entry) { $entry = @{ Account = $null; LastUsedUtc = $null; Ports = @() } }
+                if ($newAccount) { $entry['Account'] = $newAccount }
+                $entry['LastUsedUtc'] = [DateTime]::UtcNow.ToString('o')
+                $data['Workstations'][$newAddress] = $entry
+            }
+            Write-ImpactJsonFile -Path $settingsFile -Data $data
+            return $true
+        })
+    } catch {
+        Write-Log "The settings file $settingsFile could not be written: $($_.Exception.Message)" 'Warn'
+        return $false
+    }
+}
+
+function Get-ImpactWorkstationPrefill {
+    <#
+    .SYNOPSIS
+        The workstation address (and its account) to pre-fill in the location dialog.
+    .DESCRIPTION
+        First the settings file: the workstation used last (newest LastUsedUtc). Then
+        WORKSTATION_IP from the first of the given .env files that has it. Returns a
+        hashtable with Address, Account ($null when unknown) and Source ('settings',
+        '.env' or $null when nothing was found).
+    .PARAMETER EnvPaths
+        The .env files to look in, in this order.
+    #>
+    param([string[]]$EnvPaths = @())
+    $settings = Get-ImpactSettings
+    $newest = $null
+    foreach ($address in @($settings['Workstations'].Keys)) {
+        $entry = $settings['Workstations'][$address]
+        if (-not (Test-WorkstationIpAddress -Address $address)) { continue }
+        if (-not $newest -or [string]$entry['LastUsedUtc'] -gt [string]$newest.LastUsedUtc) {
+            $newest = [pscustomobject]@{ Address = $address; Account = $entry['Account']; LastUsedUtc = $entry['LastUsedUtc'] }
+        }
+    }
+    if ($newest) { return @{ Address = $newest.Address; Account = $newest.Account; Source = 'settings' } }
+    foreach ($ep in @($EnvPaths)) {
+        if ($ep -and (Test-Path -LiteralPath $ep)) {
+            # F100: Get-DotEnvValue also removes a comment after the value
+            # ('WORKSTATION_IP=10.0.0.5  # lab PC'), which used to end up in the IP box and
+            # then failed the IP check.
+            $envValue = Get-DotEnvValue -Lines @(Get-Content -LiteralPath $ep -ErrorAction SilentlyContinue) -Name 'WORKSTATION_IP'
+            if ($envValue) {
+                Write-Log "Loaded WORKSTATION_IP from $ep" 'Debug'
+                return @{ Address = $envValue; Account = $null; Source = '.env' }
+            }
+        }
+    }
+    return @{ Address = $null; Account = $null; Source = $null }
+}
+
 function Select-Location {
     param([pscustomobject]$State)
 
@@ -3595,24 +3885,15 @@ function Select-Location {
     Style-Label -Label $labelRemoteIP
     $formConnection.Controls.Add($labelRemoteIP)
 
-    $defaultIP = ''
+    # Pre-fill the address: first the workstation used last on this PC (settings file),
+    # then WORKSTATION_IP from a .env file next to the GUI or one folder above it.
     $envPaths = @(
         (Join-Path $PSScriptRoot '.env'),
         (Join-Path (Split-Path $PSScriptRoot -Parent) '.env')
     )
-    foreach ($ep in $envPaths) {
-        if ($ep -and (Test-Path -LiteralPath $ep)) {
-            # F100: Get-DotEnvValue also removes a comment after the value
-            # ('WORKSTATION_IP=10.0.0.5  # lab PC'), which used to end up in the IP box and
-            # then failed the IP check.
-            $envValue = Get-DotEnvValue -Lines @(Get-Content -LiteralPath $ep -ErrorAction SilentlyContinue) -Name 'WORKSTATION_IP'
-            if ($envValue) {
-                $defaultIP = $envValue
-                Write-Log "Loaded WORKSTATION_IP from $ep" 'Debug'
-                break
-            }
-        }
-    }
+    $prefill = Get-ImpactWorkstationPrefill -EnvPaths $envPaths
+    $defaultIP = if ($prefill.Address) { [string]$prefill.Address } else { '' }
+    if ($prefill.Source) { Write-Log "Workstation address pre-filled from $($prefill.Source)." 'Debug' }
 
     $textRemoteIP = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(330,124); Size = New-Object System.Drawing.Size(120,24); Text = $defaultIP }
     Style-TextBox -TextBox $textRemoteIP
@@ -3666,6 +3947,8 @@ function Select-Location {
         $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
         $State.ContainerLocation = "REMOTE@$userProvidedIP"
         Write-Log "User selected REMOTE container location at IP=$userProvidedIP." 'Info'
+        # Remember the workstation and its account for the next session.
+        [void](Save-ImpactSettings -Address $userProvidedIP -Account $State.RemoteUser)
         $formConnection.DialogResult = [System.Windows.Forms.DialogResult]::No
         $formConnection.Close()
     })

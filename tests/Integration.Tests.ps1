@@ -27,6 +27,11 @@ BeforeAll {
     $script:savedImpactLogDisable = $env:IMPACT_LOG_DISABLE
     $script:testRunLogFile = Join-Path ([System.IO.Path]::GetTempPath()) "impact_integration_tests_$([guid]::NewGuid().ToString('N').Substring(0,8)).log"
     $env:IMPACT_LOG_FILE = $script:testRunLogFile
+    # The same for the settings file of the PC (~/.impact_gui/settings.json, see
+    # Get-ImpactSettingsPath): no test reads or writes the real one.
+    $script:savedImpactSettingsFile = $env:IMPACT_SETTINGS_FILE
+    $script:testRunSettingsFile = Join-Path ([System.IO.Path]::GetTempPath()) "impact_integration_tests_settings_$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
+    $env:IMPACT_SETTINGS_FILE = $script:testRunSettingsFile
 
     # Import the module under test
     $modulePath = Join-Path $PSScriptRoot '..' 'current_version' 'IMPACT_Docker_GUI.psm1'
@@ -41,6 +46,8 @@ AfterAll {
     # remove the temp log file (and its rotated copy, if a test made one).
     $env:IMPACT_LOG_FILE = $script:savedImpactLogFile
     $env:IMPACT_LOG_DISABLE = $script:savedImpactLogDisable
+    $env:IMPACT_SETTINGS_FILE = $script:savedImpactSettingsFile
+    Remove-Item -LiteralPath $script:testRunSettingsFile, "$($script:testRunSettingsFile).lock" -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $script:testRunLogFile -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath "$($script:testRunLogFile).1" -Force -ErrorAction SilentlyContinue
 }

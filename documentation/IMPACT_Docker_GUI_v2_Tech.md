@@ -177,6 +177,8 @@ SessionState (PSCustomObject)
 | `Get-ContainerStatus` | Port scan, own containers, running check, leftover stopped container, recovery of password/port/volume details and the repository folder. |
 | `Show-ContainerManager` | Main window. Nested: `Get-DifferentLabelRepoPath`, `Set-ManagerBusy`, `Update-InfoBox`, `Invoke-ManagerButtonAction`; the Start and Stop code are the script blocks `$startClickBody` and `$stopClickBody`; inside Start: `Confirm-YamlFolder`, `ConvertTo-QuotedArgument`, `Invoke-StartImageBuild`. |
 | `Get-ImpactLogPathText` | The log path as text for messages (`IMPACT_LOG_FILE`, else `~/.impact_gui/logs/impact.log`, or a note when logging is off). |
+| `Get-ImpactSettings`, `Save-ImpactSettings` | The settings file `~/.impact_gui/settings.json` (`IMPACT_SETTINGS_FILE` replaces the path): the last GitHub user name and, per workstation address, the account, the time of the last use and the remembered ports. Never a password or a key. Written with `Write-ImpactJsonFile` (format number, temporary file then swap) under `Invoke-WithImpactFileLock` (lock file `settings.json.lock`, so two GUI windows never write at once); `Read-ImpactJsonFile` sets an unreadable file aside as `settings.json.unreadable-<time>` and leaves a file of a newer format unchanged. |
+| `Get-ImpactWorkstationPrefill` | The address for the location dialog: the workstation used last (settings file), else `WORKSTATION_IP` from `.env`. |
 | `Show-ImpactUnexpectedError` | Logs an unexpected error with details and shows a plain message with the log path. |
 | `Invoke-ImpactGui` | The wizard loop. |
 
@@ -402,6 +404,7 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 | Setting | Source | Default |
 |---|---|---|
 | Log file | `$env:IMPACT_LOG_FILE` | `$HOME/.impact_gui/logs/impact.log` |
+| Settings file (last user name, workstations) | `$env:IMPACT_SETTINGS_FILE` | `$HOME/.impact_gui/settings.json` |
 | Disable file logging | `$env:IMPACT_LOG_DISABLE` = `1`, `true` or `yes` | enabled |
 | Debug on the console | `$script:GlobalDebugFlag` (Debug checkbox in the location dialog) | off |
 | Rotation | `Initialize-Logging`, once per session | file > 512 KB is renamed to `impact.log.1` (overwriting the previous `.1`) |

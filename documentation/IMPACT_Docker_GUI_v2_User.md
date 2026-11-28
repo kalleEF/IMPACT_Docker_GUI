@@ -623,7 +623,9 @@ C:\Users\<you>\.impact_gui\logs\impact.log
 | `IMPACT_LOG_FILE` | Path of the log file (default: `C:\Users\<you>\.impact_gui\logs\impact.log`). |
 | `IMPACT_LOG_DISABLE` | `1`, `true` or `yes` switches the log file off. |
 
-When you report a problem, send the log file and the footer line of the Container Manager (Build / Commit / Built).
+IMPACT also keeps a small settings file, `C:\Users\<you>\.impact_gui\settings.json`. It holds your GitHub username and the address of the workstation you used last, so both are filled in at the next start. It holds no password and no key. You can delete it at any time; IMPACT then starts with empty boxes.
+
+When you report a problem, send the log file and the footer line of the Container Manager (Build / Commit / Built). The log and the settings file contain the workstation address: send them only to the administrator.
 
 ---
 
