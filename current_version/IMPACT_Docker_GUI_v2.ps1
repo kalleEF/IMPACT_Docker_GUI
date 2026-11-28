@@ -1309,6 +1309,8 @@ function Show-ContainerManager {
     Style-CheckBox -CheckBox $chkVolumes
     Style-CheckBox -CheckBox $chkRebuild
     Style-CheckBox -CheckBox $chkHigh
+    # REMOTE (spec 7.6): new starts never use volumes, so the control is hidden.
+    $chkVolumes.Visible = ($State.ContainerLocation -eq 'LOCAL')
     $form.Controls.Add($chkVolumes)
     $form.Controls.Add($chkRebuild)
     $form.Controls.Add($chkHigh)
@@ -1612,11 +1614,18 @@ function Show-ContainerManager {
         # this hint, Start checks the volumes properly before it changes anything.
         try {
             $hintNames = Get-ImpactVolumeNames -ContainerName $State.ContainerName
+            $hintList = @($hintNames.Output, $hintNames.Synthpop)
+            # REMOTE: also the names of version 2.0 (spec 7.6).
+            if ($State.ContainerLocation -ne 'LOCAL') {
+                $hintOld = Get-ImpactOldVolumeNames -UserName $State.UserName
+                $hintList += @($hintOld.Output, $hintOld.Synthpop)
+            }
             $hintCtx = Get-DockerContextArgs -State $State
             $existingVolumes = @(& docker @hintCtx volume ls --format '{{.Name}}' 2>$null)
-            if ($LASTEXITCODE -eq 0 -and ($existingVolumes -contains $hintNames.Output -or $existingVolumes -contains $hintNames.Synthpop)) {
+            if ($LASTEXITCODE -eq 0 -and @($hintList | Where-Object { $existingVolumes -contains $_ }).Count -gt 0) {
                 Write-Log "Docker volumes from an earlier session of $($State.ContainerName) still exist." 'Warn'
-                $chkVolumes.Checked = $true
+                # LOCAL: tick the box, as before. REMOTE: the box is hidden; Start offers the copy.
+                if ($State.ContainerLocation -eq 'LOCAL') { $chkVolumes.Checked = $true }
                 $lblStatus.Text = 'Results from an earlier session are still in Docker volumes. Click Start to copy them back.'
             }
         } catch {
@@ -1644,12 +1653,21 @@ function Show-ContainerManager {
             }
             $txtPort.Text = [string]$wsPort
         }
-        $useVolumes = $chkVolumes.Checked
+        # REMOTE: never volumes (spec 7.6), whatever the hidden control holds.
+        $useVolumes = ($State.ContainerLocation -eq 'LOCAL' -and $chkVolumes.Checked)
         $rebuild    = $chkRebuild.Checked
         $highComp   = $chkHigh.Checked
         $portOverride = $txtPort.Text.Trim()
         $customParams = $txtParams.Text.Trim()
         $simDesign = $txtYaml.Text.Trim()
+        # REMOTE: Custom Params only from the allowed list (spec 7.6).
+        if ($State.ContainerLocation -ne 'LOCAL' -and $customParams) {
+            $paramsProblem = Get-ImpactCustomParamsProblem -Tokens @(Split-DockerCustomParams -Text $customParams)
+            if ($paramsProblem) {
+                [System.Windows.Forms.MessageBox]::Show($paramsProblem, 'Custom Params not allowed', 'OK', 'Warning') | Out-Null
+                return
+            }
+        }
 
         Write-Log ("Start clicked with options -> volumes={0} rebuild={1} highComp={2} port={3} params='{4}' yaml='{5}'" -f $useVolumes,$rebuild,$highComp,$portOverride,$customParams,$simDesign) 'Debug'
 
@@ -1936,6 +1954,13 @@ function Show-ContainerManager {
             @{ Name = $volOut; HostDir = $outputDir },
             @{ Name = $volSyn; HostDir = $synthDir }
         )
+        # REMOTE (spec 7.6): also the names of version 2.0, which recorded no folder.
+        $isRemoteStart = ($State.ContainerLocation -ne 'LOCAL')
+        if ($isRemoteStart) {
+            $oldVolNames = Get-ImpactOldVolumeNames -UserName $State.UserName
+            $volPairs += @{ Name = $oldVolNames.Output; HostDir = $outputDir }
+            $volPairs += @{ Name = $oldVolNames.Synthpop; HostDir = $synthDir }
+        }
         $leftovers = @()
         foreach ($vp in $volPairs) {
             $vi = Get-ImpactVolumeInfo -State $State -VolumeName $vp.Name
@@ -1949,14 +1974,19 @@ function Show-ContainerManager {
                     return
                 }
                 # Prefer the folder recorded when the volume was created: the YAML may point
-                # somewhere else now.
-                $target = if ($vi.TargetDir) { $vi.TargetDir } else { $vp.HostDir }
+                # somewhere else now. In REMOTE only a folder inside the model's storage.
+                $target = Select-ImpactLeftoverTarget -State $State -RecordedDir $vi.TargetDir -CurrentDir $vp.HostDir -StorageFolders $storageFolders
                 $leftovers += [pscustomobject]@{ Name = $vp.Name; Target = $target }
             }
         }
         if ($leftovers.Count -gt 0) {
             $leftList = ($leftovers | ForEach-Object { "  - $($_.Name)`n      -> $($_.Target)" }) -join "`n"
             $leftMsg = "Docker volumes from an earlier session of '$($State.ContainerName)' still exist:`n`n$leftList`n`nThey may contain results that were never copied back (for example after a crash, a reboot or a failed Stop).`n`nYes: copy their contents into the folders shown above, then start (recommended). Files in those folders that are newer than the copy in the volume are kept.`nNo: delete them WITHOUT copying, then start.`nCancel: do nothing."
+            if ($isRemoteStart) {
+                # REMOTE (spec 7.6): nothing is deleted before a successful copy. "No" starts
+                # without copying and keeps the volumes for a later copy.
+                $leftMsg = "Docker volumes from an earlier session still exist on the workstation:`n`n$leftList`n`nThey may contain results that were never copied back (for example after a crash, a reboot or a failed Stop). The folder after each arrow is where IMPACT would copy them.`n`nYes: copy their contents into those folders, then start (recommended). Files there that are newer than the copy in the volume are kept. A volume is removed only after its copy succeeded.`nNo: start without copying; the volumes stay.`nCancel: do nothing."
+            }
             $leftChoice = [System.Windows.Forms.MessageBox]::Show($leftMsg, 'Earlier results found', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)
             if ($leftChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
                 # Copying large results can take a while: busy mode (see Set-ManagerBusy).
@@ -1968,7 +1998,10 @@ function Show-ContainerManager {
                         # -KeepNewerOnHost (B3-R1): files written into the folder AFTER that
                         # earlier session (for example by a run without volumes) are newer and
                         # must not be replaced by the older copy from the volume.
-                        $syncLeft = Sync-ImpactVolumeToHost -State $State -VolumeName $lo.Name -HostDir $lo.Target -KeepNewerOnHost
+                        # REMOTE: copied as the person's account and the shared group, so the
+                        # files belong to them (the helper would otherwise write as root).
+                        $runAs = if ($isRemoteStart) { "$($State.Metadata['RemoteUid']):$($State.Metadata['RemoteSharedGid'])" } else { '' }
+                        $syncLeft = Sync-ImpactVolumeToHost -State $State -VolumeName $lo.Name -HostDir $lo.Target -KeepNewerOnHost -RunAs $runAs
                         if (-not $syncLeft.Success) {
                             [System.Windows.Forms.MessageBox]::Show("$($syncLeft.Message)`n`nNothing was deleted: the volume still holds the data. The container was not started.",'Copy failed','OK','Error') | Out-Null
                             return
@@ -1977,19 +2010,23 @@ function Show-ContainerManager {
                 } finally {
                     Set-ManagerBusy -Busy $false
                 }
+            } elseif ($leftChoice -eq [System.Windows.Forms.DialogResult]::No -and $isRemoteStart) {
+                Write-Log "Earlier volumes kept without copying: $(($leftovers | ForEach-Object { $_.Name }) -join ', ')" 'Warn'
+                $leftovers = @()
             } elseif ($leftChoice -eq [System.Windows.Forms.DialogResult]::No) {
                 $confirmDiscard = [System.Windows.Forms.MessageBox]::Show("Really delete these volumes and everything in them? This cannot be undone.`n`n$leftList", 'Delete earlier results?', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
                 if ($confirmDiscard -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             } else {
                 return
             }
-            # Only reached when the copy succeeded or the user explicitly chose to discard.
-            $rmLeftOut = & docker @ctxPrefix (@('volume','rm') + @($leftovers | ForEach-Object { $_.Name })) 2>&1
-            if ($LASTEXITCODE -ne 0) {
+            # Only reached when the copy succeeded or the user explicitly chose to discard
+            # (REMOTE "No" emptied the list above: nothing is removed then).
+            if ($leftovers.Count -gt 0) { $rmLeftOut = & docker @ctxPrefix (@('volume','rm') + @($leftovers | ForEach-Object { $_.Name })) 2>&1 }
+            if ($leftovers.Count -gt 0 -and $LASTEXITCODE -ne 0) {
                 [System.Windows.Forms.MessageBox]::Show("Could not remove the old Docker volumes:`n$rmLeftOut",'Volume error','OK','Error') | Out-Null
                 return
             }
-            Write-Log "Removed earlier volumes: $(($leftovers | ForEach-Object { $_.Name }) -join ', ')" 'Info'
+            if ($leftovers.Count -gt 0) { Write-Log "Removed earlier volumes: $(($leftovers | ForEach-Object { $_.Name }) -join ', ')" 'Info' }
         }
 
         if ($useVolumes) {

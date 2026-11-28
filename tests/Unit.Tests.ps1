@@ -3921,7 +3921,8 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
         # ('' inside a text in single quotes stands for one single quote.)
         $expectedSources = [ordered]@{
             # The four boxes of the window that end up in the 'docker run' list.
-            useVolumes   = @('$useVolumes = $chkVolumes.Checked')
+            # REMOTE never uses volumes (spec 7.6); in LOCAL the value is the box, as before.
+            useVolumes   = @('$useVolumes = ($State.ContainerLocation -eq ''LOCAL'' -and $chkVolumes.Checked)')
             highComp     = @('$highComp = $chkHigh.Checked')
             customParams = @('$customParams = $txtParams.Text.Trim()')
             portOverride = @('$portOverride = $txtPort.Text.Trim()')
@@ -5141,5 +5142,93 @@ Describe 'RStudio password (spec 7.8)' -Tag Unit {
     It 'Asks for no new password in NonInteractive mode' -Skip:(-not $IsWindows) {
         Enable-NonInteractiveMode
         try { Show-ImpactNewPasswordDialog -UserName 'alice' | Should -BeNullOrEmpty } finally { Disable-NonInteractiveMode }
+    }
+}
+
+Describe 'REMOTE: Custom Params allowed list and no volumes (spec 7.6)' -Tag Unit {
+    Context 'Custom Params' {
+        It 'Accepts the allowed options in both forms' {
+            $tokens = @(Split-DockerCustomParams -Text '--shm-size 8g --cpus 4 -m 64g --memory-swap -1 --gpus all --ulimit nofile=1024:2048 -e TZ=Europe/Berlin --env=LANG=de_DE.UTF-8 --cpus=2.5 --memory=1.5g --gpus "device=0,1"')
+            Get-ImpactCustomParamsProblem -Tokens $tokens | Should -BeNullOrEmpty
+        }
+        It 'Accepts no Custom Params at all' {
+            Get-ImpactCustomParamsProblem -Tokens @() | Should -BeNullOrEmpty
+        }
+        It 'Refuses <Text>' -ForEach @(
+            @{ Text = '-p 9000:8787';          Expect = 'not allowed' }
+            @{ Text = '-v /:/host';            Expect = 'not allowed' }
+            @{ Text = '--privileged';          Expect = 'not allowed' }
+            @{ Text = '--CPUS 2';              Expect = 'not allowed' }
+            @{ Text = '-m=4g';                 Expect = 'not allowed' }
+            @{ Text = '-e DISABLE_AUTH=true';  Expect = 'set by IMPACT' }
+            @{ Text = '-e PASSWORD=abc';       Expect = 'set by IMPACT' }
+            @{ Text = '--env=password=abc';    Expect = 'set by IMPACT' }
+            @{ Text = '-e IMPACT_UID=0';       Expect = 'set by IMPACT' }
+            @{ Text = '-e ROOT=TRUE';          Expect = 'set by IMPACT' }
+            @{ Text = '-e TZ';                 Expect = 'NAME=value' }
+            @{ Text = '--cpus abc';            Expect = 'not a valid value' }
+            @{ Text = '--shm-size 8 gb';       Expect = 'not a valid value|not allowed' }
+            @{ Text = '-m';                    Expect = 'needs a value' }
+            @{ Text = '--ulimit nofile';       Expect = 'not a valid value' }
+        ) {
+            Get-ImpactCustomParamsProblem -Tokens @(Split-DockerCustomParams -Text $Text) | Should -Match $Expect
+        }
+        It 'Refuses forbidden Custom Params in the REMOTE run command and keeps LOCAL as it was' {
+            $remote = New-TestSessionState -UserName 'alice' -Password 'pw-words-here' -Location 'REMOTE@192.0.2.24'
+            { Build-DockerRunCommand -State $remote -CustomParams '-e DISABLE_AUTH=true' -ImageName 'img' -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/m/outputs' -SynthpopDir '/srv/m/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/k' } | Should -Throw '*set by IMPACT*'
+            $ok = Build-DockerRunCommand -State $remote -CustomParams '--shm-size 8g' -ImageName 'img' -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/m/outputs' -SynthpopDir '/srv/m/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/k'
+            ($ok -join ' ') | Should -Match '--shm-size 8g'
+            $local = New-TestSessionState -UserName 'alice' -Password 'pw-words-here' -Location 'LOCAL'
+            $localArgs = Build-DockerRunCommand -State $local -CustomParams '-e DISABLE_AUTH=true' -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k'
+            ($localArgs -join ' ') | Should -Match 'DISABLE_AUTH=true'
+        }
+    }
+
+    Context 'Volumes' {
+        It 'Starts REMOTE without volumes even when they are asked for' {
+            $remote = New-TestSessionState -UserName 'alice' -Password 'pw-words-here' -Location 'REMOTE@192.0.2.24'
+            $remote.ContainerName = 'R_alice'
+            $remote.SelectedRepo = 'R'
+            $remoteArgs = Build-DockerRunCommand -State $remote -UseVolumes $true -ImageName 'img' -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/m/outputs' -SynthpopDir '/srv/m/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/k'
+            $joined = $remoteArgs -join ' '
+            $joined | Should -Not -Match 'impactncd_output_'
+            $joined | Should -Match 'type=bind,source=/srv/m/outputs,target=/home/rstudio/R/outputs'
+            $joined | Should -Match 'impact.use_volumes=false'
+        }
+        It 'Knows the volume names of version 2.0' {
+            $old = Get-ImpactOldVolumeNames -UserName 'alice'
+            $old.Output | Should -Be 'impactncd_germany_output_alice'
+            $old.Synthpop | Should -Be 'impactncd_germany_synthpop_alice'
+        }
+        It 'Copies a leftover REMOTE volume to its recorded folder only inside the model storage' {
+            $remote = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+            $storage = @('/srv/disk_a/germany', '/srv/disk_b/germany')
+            Select-ImpactLeftoverTarget -State $remote -RecordedDir '/srv/disk_b/germany/outputs/run1' -CurrentDir '/srv/disk_a/germany/outputs' -StorageFolders $storage | Should -Be '/srv/disk_b/germany/outputs/run1'
+            Select-ImpactLeftoverTarget -State $remote -RecordedDir '/home/shared/old_outputs' -CurrentDir '/srv/disk_a/germany/outputs' -StorageFolders $storage | Should -Be '/srv/disk_a/germany/outputs'
+            Select-ImpactLeftoverTarget -State $remote -RecordedDir '' -CurrentDir '/srv/disk_a/germany/outputs' -StorageFolders $storage | Should -Be '/srv/disk_a/germany/outputs'
+            $local = New-TestSessionState -Location 'LOCAL'
+            Select-ImpactLeftoverTarget -State $local -RecordedDir 'D:\old' -CurrentDir 'C:\r\outputs' | Should -Be 'D:\old'
+        }
+        It 'Runs the copy helper as the given account and group, and as before without one' {
+            # The mock records every call as one line, so the test can look at the copy call.
+            $global:ImpactTestDockerCalls = [System.Collections.Generic.List[string]]::new()
+            Mock docker {
+                $global:LASTEXITCODE = 0
+                $joined = ($args | ForEach-Object { $_ }) -join ' '
+                $global:ImpactTestDockerCalls.Add($joined)
+                if ($joined -match 'volume inspect') { return '{"impact.target_dir":"/srv/m/outputs"}' }
+                return ''
+            } -ModuleName 'IMPACT_Docker_GUI'
+            try {
+                $remote = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+                (Sync-ImpactVolumeToHost -State $remote -VolumeName 'impactncd_germany_output_alice' -HostDir '/srv/m/outputs' -KeepNewerOnHost -RunAs '1003:1004').Success | Should -BeTrue
+                @($global:ImpactTestDockerCalls | Where-Object { $_ -match '(^| )run --rm --user 1003:1004 -v impactncd_germany_output_alice:/volume ' }).Count | Should -Be 1
+                $global:ImpactTestDockerCalls.Clear()
+                (Sync-ImpactVolumeToHost -State $remote -VolumeName 'impactncd_germany_output_alice' -HostDir '/srv/m/outputs').Success | Should -BeTrue
+                @($global:ImpactTestDockerCalls | Where-Object { $_ -match '(^| )run --rm -v impactncd_germany_output_alice:/volume ' }).Count | Should -Be 1
+            } finally {
+                Remove-Variable -Name ImpactTestDockerCalls -Scope Global -ErrorAction SilentlyContinue
+            }
+        }
     }
 }

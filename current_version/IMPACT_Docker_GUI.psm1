@@ -6205,7 +6205,20 @@ function Build-DockerRunCommand {
 
     # Tokenise like a shell (quotes keep a value with spaces together, no empty
     # arguments), see Split-DockerCustomParams (F102).
-    if ($CustomParams) { $dockerArgs += @(Split-DockerCustomParams -Text $CustomParams) }
+    # REMOTE (spec 7.6): only the allowed list. The Start button checks it first and
+    # explains a refusal; this check is the safety net.
+    if ($CustomParams) {
+        $customTokens = @(Split-DockerCustomParams -Text $CustomParams)
+        if ($State.ContainerLocation -ne 'LOCAL') {
+            $paramsProblem = Get-ImpactCustomParamsProblem -Tokens $customTokens
+            if ($paramsProblem) { throw $paramsProblem }
+        }
+        $dockerArgs += $customTokens
+    }
+
+    # REMOTE (spec 7.6): every new start runs without Docker volumes, whatever the
+    # control says; the folders are mounted directly.
+    if ($State.ContainerLocation -ne 'LOCAL') { $UseVolumes = $false }
 
     $volOut = ''
     $volSyn = ''
@@ -6283,6 +6296,52 @@ function Get-ImpactVolumeNames {
     }
 }
 
+function Get-ImpactOldVolumeNames {
+    <#
+    .SYNOPSIS
+        The names version 2.0 gave its two Docker volumes: impactncd_germany_output_<user>
+        and impactncd_germany_synthpop_<user> (spec 7.6).
+    .DESCRIPTION
+        Version 2.0 named them after the GitHub user name only. Such a volume can hold the
+        only copy of results of a session that was never copied back, so a REMOTE Start
+        looks for these names too. No target folder is recorded for them.
+    #>
+    param([Parameter(Mandatory)][string]$UserName)
+    return [pscustomobject]@{
+        Output   = "impactncd_germany_output_$UserName"
+        Synthpop = "impactncd_germany_synthpop_$UserName"
+    }
+}
+
+function Select-ImpactLeftoverTarget {
+    <#
+    .SYNOPSIS
+        The folder a leftover volume is copied back to.
+    .DESCRIPTION
+        LOCAL (as before): the folder recorded when the volume was created, else the
+        folder of sim_design.yaml. REMOTE: the recorded folder only when it lies inside one
+        of the model's storage folders (spec 6.4); otherwise, and for volumes of version 2.0
+        that record no folder, the folder of sim_design.yaml, which the storage routine has
+        checked. The person sees the folder and decides before anything is copied.
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [string]$RecordedDir,
+        [string]$CurrentDir,
+        [string[]]$StorageFolders = @()
+    )
+    if ($State.ContainerLocation -eq 'LOCAL') {
+        if ($RecordedDir) { return $RecordedDir }
+        return $CurrentDir
+    }
+    if ($RecordedDir) {
+        foreach ($folder in $StorageFolders) {
+            if ($RecordedDir -ceq $folder -or (Test-ImpactPathIsBelow -Child $RecordedDir -Parent $folder)) { return $RecordedDir }
+        }
+    }
+    return $CurrentDir
+}
+
 <#
 .SYNOPSIS Splits the 'Custom Params' text box into separate docker arguments.
 .DESCRIPTION Works like a simple shell: whitespace separates arguments, and text in
@@ -6316,6 +6375,73 @@ function Split-DockerCustomParams {
     # A missing closing quote is forgiven: the rest of the text becomes the last token.
     if ($inToken) { $tokens.Add($current.ToString()) }
     return $tokens.ToArray()
+}
+
+# Variables of the container's settings that IMPACT sets itself, or that change the
+# account or its rights inside the container (the Rocker image reads USER, ROOT, UMASK,
+# RUNROOTLESS and DEFAULT_USER). Custom Params in REMOTE must not set them (spec 7.6);
+# every name that starts with IMPACT_ is refused as well.
+$script:ImpactReservedEnvNames = @('PASSWORD', 'DISABLE_AUTH', 'USERID', 'GROUPID', 'USER', 'ROOT', 'UMASK',
+    'RUNROOTLESS', 'DEFAULT_USER', 'CONTAINER_REPO_NAME', 'SYNC_ENABLED', 'GIT_SSH_COMMAND')
+
+function Get-ImpactCustomParamsProblem {
+    <#
+    .SYNOPSIS
+        Checks the Custom Params of a REMOTE start against the allowed list of spec 7.6.
+        Returns $null when they are allowed, otherwise a message for the person.
+    .DESCRIPTION
+        Allowed: --shm-size, --cpus, -m or --memory, --memory-swap, --gpus, --ulimit, each
+        with its value as the next argument or after '=' (long names only), and
+        -e NAME=value or --env NAME=value for names IMPACT does not use itself. Each value
+        must have the form Docker expects (for example 8g, 4, 1.5, nofile=1024:2048).
+        The list protects against mistakes such as switching off the RStudio login
+        (-e DISABLE_AUTH=true) or a second port. Options are compared with exact case,
+        like Docker does.
+    .PARAMETER Tokens
+        The arguments as Split-DockerCustomParams returns them.
+    #>
+    param([string[]]$Tokens = @())
+    $allowedText = 'In REMOTE, Custom Params accept only: --shm-size, --cpus, -m or --memory, --memory-swap, --gpus, --ulimit, and -e NAME=value for names that IMPACT does not set itself.'
+    $sizePattern = '^\d+(\.\d+)?[bkmgBKMG]?$'
+    $patterns = @{
+        '--shm-size'    = $sizePattern
+        '--cpus'        = '^\d+(\.\d+)?$'
+        '--memory'      = $sizePattern
+        '--memory-swap' = '^(-1|\d+(\.\d+)?[bkmgBKMG]?)$'
+        '--gpus'        = '^[A-Za-z0-9=,:."]+$'
+        '--ulimit'      = '^[a-z]+=-?\d+(:-?\d+)?$'
+        '--env'         = ''
+    }
+    $i = 0
+    while ($i -lt $Tokens.Count) {
+        $token = [string]$Tokens[$i]
+        $option = $token
+        $value = $null
+        if ($token -cmatch '^(--[a-z-]+)=(.*)$') { $option = $Matches[1]; $value = $Matches[2] }
+        if ($option -ceq '-m') { $option = '--memory' }
+        elseif ($option -ceq '-e') { $option = '--env' }
+        # The keys are compared with exact case (Docker's options are lower case).
+        $known = @($patterns.Keys | Where-Object { $_ -ceq $option })
+        if ($known.Count -eq 0) { return "'$token' is not allowed. $allowedText" }
+        if ($null -eq $value) {
+            if ($i + 1 -ge $Tokens.Count) { return "'$token' needs a value. $allowedText" }
+            $value = [string]$Tokens[$i + 1]
+            $i += 2
+        } else {
+            $i += 1
+        }
+        if ($option -ceq '--env') {
+            if ($value -notmatch '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { return "'$value' is not of the form NAME=value. $allowedText" }
+            $envName = $Matches[1]
+            if ($Matches[2] -match '[\x00-\x1f\x7f]') { return "The value of $envName contains a control character." }
+            if ($script:ImpactReservedEnvNames -contains $envName -or $envName -like 'IMPACT_*') {
+                return "The variable $envName is set by IMPACT itself (or changes the account in the container) and cannot be given in Custom Params."
+            }
+        } elseif ($value -cnotmatch $patterns[$option]) {
+            return "'$value' is not a valid value for $option."
+        }
+    }
+    return $null
 }
 
 <#
@@ -6428,7 +6554,15 @@ function Initialize-RsyncHelperImage {
              into the folder, and the old volume copy must not replace them (B3-R1).
 #>
 function Sync-ImpactVolumeToHost {
-    param([pscustomobject]$State, [string]$VolumeName, [string]$HostDir, [switch]$KeepNewerOnHost)
+    param(
+        [pscustomobject]$State,
+        [string]$VolumeName,
+        [string]$HostDir,
+        [switch]$KeepNewerOnHost,
+        # REMOTE: 'uid:gid' of the person's account and the shared group, so the copied
+        # files belong to the person (the helper otherwise runs as root). Empty in LOCAL.
+        [string]$RunAs = ''
+    )
     $result = [pscustomobject]@{ Success = $false; Missing = $false; Message = '' }
     if ([string]::IsNullOrWhiteSpace($VolumeName) -or [string]::IsNullOrWhiteSpace($HostDir)) {
         $result.Message = "Cannot copy volume '$VolumeName': the folder to copy it to is unknown."
@@ -6461,7 +6595,8 @@ function Sync-ImpactVolumeToHost {
         # Docker silently CREATES a missing host folder (on the workstation even owned by
         # root), so a copy to a folder that no longer exists "succeeded" into a new, empty
         # folder and the caller then deleted the volume. '--mount' refuses a missing folder.
-        $out = & docker @ctx (@('run','--rm','-v',"$($VolumeName):/volume",'--mount',"type=bind,source=$backup,target=/backup",'rsync-alpine') + $rsyncArgs) 2>&1
+        $userArgs = if ($RunAs) { @('--user', $RunAs) } else { @() }
+        $out = & docker @ctx (@('run','--rm') + $userArgs + @('-v',"$($VolumeName):/volume",'--mount',"type=bind,source=$backup,target=/backup",'rsync-alpine') + $rsyncArgs) 2>&1
         $code = $LASTEXITCODE
     } catch {
         $out = $_.Exception.Message
@@ -6764,6 +6899,9 @@ Export-ModuleMember -Function @(
     'Wait-ImpactContainerReady'
     'Get-ImpactNotReadyMessage'
     'Show-ImpactNewPasswordDialog'
+    'Get-ImpactCustomParamsProblem'
+    'Get-ImpactOldVolumeNames'
+    'Select-ImpactLeftoverTarget'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'
