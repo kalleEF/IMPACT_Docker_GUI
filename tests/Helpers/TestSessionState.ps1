@@ -57,7 +57,7 @@ function New-TestSessionState {
     if ($state.ContainerLocation -eq 'LOCAL') {
         $state.Paths.LocalRepo = Join-Path $TempDir "impact_test_repo/$SelectedRepo"
     } else {
-        $state.RemoteRepoBase = "/home/$($state.RemoteUser)/Schreibtisch/Repositories"
+        $state.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $state.RemoteUser).RepoBase
         $state.Paths.RemoteRepo = "$($state.RemoteRepoBase)/$SelectedRepo"
     }
 

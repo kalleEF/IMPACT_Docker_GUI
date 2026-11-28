@@ -66,9 +66,13 @@ Describe 'New-SessionState' -Tag Unit {
         $state.PSObject.Properties.Name | Should -Contain 'Metadata'
     }
 
-    It 'Has correct default RemoteUser' {
+    It 'Has a default RemoteUser that is a valid account name' {
+        # The shared account of the workstation. Its real name is a site value and is not
+        # written into the tests; this test checks that a default exists and has the shape
+        # of a Linux account name (lower case letters, digits, '_' and '-').
         $state = New-SessionState
-        $state.RemoteUser | Should -Be 'php-workstation'
+        $state.RemoteUser | Should -Not -BeNullOrEmpty
+        $state.RemoteUser | Should -MatchExactly '^[a-z_][a-z0-9_-]*$'
     }
 
     It 'Has Paths hashtable with expected keys' {
@@ -141,8 +145,8 @@ Describe 'Convert-PathToDockerFormat' -Tag Unit {
 Describe 'Get-RemoteHostString' -Tag Unit {
     It 'Returns RemoteHost when set' {
         $state = New-TestSessionState -Location 'REMOTE@10.0.0.1'
-        $state.RemoteHost = 'php-workstation@10.0.0.1'
-        Get-RemoteHostString -State $state | Should -Be 'php-workstation@10.0.0.1'
+        $state.RemoteHost = 'shared-account@10.0.0.1'
+        Get-RemoteHostString -State $state | Should -Be 'shared-account@10.0.0.1'
     }
 
     It 'Falls back to RemoteHostIp when RemoteHost is null' {
@@ -210,7 +214,7 @@ Host github.com
 
 # IMPACT Docker GUI entry
 Host 10.0.0.5
-    User php-workstation
+    User shared-account
     IdentityFile ~/.ssh/id_ed25519_testuser
 
 Host other.host
@@ -269,7 +273,7 @@ Host keep.me
 
 # IMPACT Docker GUI - auto-generated entry
 Host 192.168.1.100
-    User php-workstation
+    User shared-account
     IdentityFile ~/.ssh/id_ed25519_user
 "@
         Set-Content -Path $configFile -Value $content
@@ -386,38 +390,38 @@ Describe 'Get-YamlPathValue (REMOTE / sim_design.yaml)' -Tag Unit {
     }
 
     It 'Returns absolute /mnt output_dir as-is from remote sim_design.yaml' {
-        $yaml = "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs`nsynthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop"
+        $yaml = "output_dir: /srv/model-storage/Base/outputs`nsynthpop_dir: /srv/model-storage/Base/inputs/synthpop"
         Set-Content -Path $script:remoteYamlFile -Value $yaml
-        Mock ssh { "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs`nsynthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop" } -ModuleName 'IMPACT_Docker_GUI'
+        Mock ssh { "output_dir: /srv/model-storage/Base/outputs`nsynthpop_dir: /srv/model-storage/Base/inputs/synthpop" } -ModuleName 'IMPACT_Docker_GUI'
 
-        $state = New-TestSessionState -Location 'REMOTE@10.152.14.124'
-        $baseDir = '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany'
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+        $baseDir = '/home/shared-account/Repositories/IMPACTncd_Germany'
         $result = Get-YamlPathValue -State $state -YamlPath $script:remoteYamlFile -Key 'output_dir' -BaseDir $baseDir
         # Absolute path - returned as-is, NOT joined with BaseDir
-        $result | Should -Be '/mnt/Storage_1/IMPACT_Storage/Base/outputs'
+        $result | Should -Be '/srv/model-storage/Base/outputs'
     }
 
     It 'Returns absolute /mnt synthpop_dir as-is from remote sim_design.yaml' {
-        $yaml = "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs`nsynthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop"
+        $yaml = "output_dir: /srv/model-storage/Base/outputs`nsynthpop_dir: /srv/model-storage/Base/inputs/synthpop"
         Set-Content -Path $script:remoteYamlFile -Value $yaml
-        Mock ssh { "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs`nsynthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop" } -ModuleName 'IMPACT_Docker_GUI'
+        Mock ssh { "output_dir: /srv/model-storage/Base/outputs`nsynthpop_dir: /srv/model-storage/Base/inputs/synthpop" } -ModuleName 'IMPACT_Docker_GUI'
 
-        $state = New-TestSessionState -Location 'REMOTE@10.152.14.124'
-        $baseDir = '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany'
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+        $baseDir = '/home/shared-account/Repositories/IMPACTncd_Germany'
         $result = Get-YamlPathValue -State $state -YamlPath $script:remoteYamlFile -Key 'synthpop_dir' -BaseDir $baseDir
-        $result | Should -Be '/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop'
+        $result | Should -Be '/srv/model-storage/Base/inputs/synthpop'
     }
 
     It 'Strips inline comment from remote YAML value' {
-        $yaml = "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs  # main output mount"
+        $yaml = "output_dir: /srv/model-storage/Base/outputs  # main output mount"
         Set-Content -Path $script:remoteYamlFile -Value $yaml
-        Mock ssh { "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs  # main output mount" } -ModuleName 'IMPACT_Docker_GUI'
+        Mock ssh { "output_dir: /srv/model-storage/Base/outputs  # main output mount" } -ModuleName 'IMPACT_Docker_GUI'
 
-        $state = New-TestSessionState -Location 'REMOTE@10.152.14.124'
-        $baseDir = '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany'
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+        $baseDir = '/home/shared-account/Repositories/IMPACTncd_Germany'
         $result = Get-YamlPathValue -State $state -YamlPath $script:remoteYamlFile -Key 'output_dir' -BaseDir $baseDir
         $result | Should -Not -Match '#'
-        $result | Should -Be '/mnt/Storage_1/IMPACT_Storage/Base/outputs'
+        $result | Should -Be '/srv/model-storage/Base/outputs'
     }
 }
 
@@ -471,12 +475,12 @@ Describe 'Build-DockerRunCommand' -Tag Unit {
     }
 
     It 'Appends high-compute flags only for remote mode' {
-        $remoteState = New-TestSessionState -UserName 'alice' -Password 'secret' -Location 'REMOTE@10.152.14.124'
+        $remoteState = New-TestSessionState -UserName 'alice' -Password 'secret' -Location 'REMOTE@192.0.2.24'
         $args = Build-DockerRunCommand -State $remoteState -HighCompute $true -ImageName 'test-image' `
-            -ProjectRoot '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany' `
-            -OutputDir '/mnt/Storage_1/IMPACT_Storage/Base/outputs' `
-            -SynthpopDir '/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop' `
-            -SshKeyPath '/home/php-workstation/.ssh/id_ed25519_alice'
+            -ProjectRoot '/home/shared-account/Repositories/IMPACTncd_Germany' `
+            -OutputDir '/srv/model-storage/Base/outputs' `
+            -SynthpopDir '/srv/model-storage/Base/inputs/synthpop' `
+            -SshKeyPath '/home/shared-account/.ssh/id_ed25519_alice'
 
         $args | Should -Contain '--cpus'
         $args | Should -Contain '32'
@@ -760,7 +764,7 @@ Describe 'Test-AndCreateDirectory' -Tag Unit {
         Mock ssh { return 'EXISTS' } -ModuleName 'IMPACT_Docker_GUI'
 
         $state = New-TestSessionState -Location 'REMOTE@10.0.0.5'
-        $result = Test-AndCreateDirectory -State $state -Path '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany/outputs' -PathKey 'output_dir'
+        $result = Test-AndCreateDirectory -State $state -Path '/home/shared-account/Repositories/IMPACTncd_Germany/outputs' -PathKey 'output_dir'
         $result | Should -BeTrue
     }
 }
@@ -849,19 +853,19 @@ Describe 'Ensure-SshConfigEntry' -Tag Unit {
     }
 
     It 'Creates an entry for a new host (in the temp folder, not in the real ~/.ssh)' {
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         Test-Path -LiteralPath $script:configPath | Should -BeTrue -Because 'the redirected config file must have been written'
         $content = Get-Content -LiteralPath $script:configPath -Raw
         $content | Should -Match "(?m)^Host $([regex]::Escape($script:testIp))\s*$"
-        $content | Should -Match '(?m)^\s+User php-workstation\s*$'
+        $content | Should -Match '(?m)^\s+User shared-account\s*$'
         $content | Should -Match '(?m)^\s+IdentitiesOnly yes\s*$'
         @(Get-TestHostIdentityFiles -ConfigPath $script:configPath -HostIp $script:testIp) | Should -Be @($script:keyA)
     }
 
     It 'Does not duplicate the entry on a second call with the same key' {
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         $content = Get-Content -LiteralPath $script:configPath -Raw
         ([regex]::Matches($content, "(?m)^Host $([regex]::Escape($script:testIp))\s*$")).Count | Should -Be 1
@@ -871,18 +875,18 @@ Describe 'Ensure-SshConfigEntry' -Tag Unit {
     # checks that the key file exists, which works on Linux too. (This test used to be
     # skipped outside Windows because of an older version of that check.)
     It 'Leaves a valid entry byte-for-byte unchanged' {
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
         # Without this check the test would also pass when no config file is written at
         # all: both reads below would then give $null.
         Test-Path -LiteralPath $script:configPath | Should -BeTrue -Because 'the redirected config file must have been written'
         $before = Get-Content -LiteralPath $script:configPath -Raw
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
         Get-Content -LiteralPath $script:configPath -Raw | Should -BeExactly $before
     }
 
     It 'Keeps the entries of other hosts' {
         Set-Content -LiteralPath $script:configPath -Value @("Host github.com", "    User git", "", "Host other.example", "    User someone")
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         $content = Get-Content -LiteralPath $script:configPath -Raw
         $content | Should -Match '(?m)^Host github\.com\s*$'
@@ -893,8 +897,8 @@ Describe 'Ensure-SshConfigEntry' -Tag Unit {
 
     It 'Replaces the entry when its key file was deleted' {
         $deletedKey = (Join-Path $script:fakeHome 'keys/id_ed25519_deleted') -replace '\\', '/'
-        Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User php-workstation", "    IdentityFile $deletedKey")
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User shared-account", "    IdentityFile $deletedKey")
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         $content = Get-Content -LiteralPath $script:configPath -Raw
         ([regex]::Matches($content, "(?m)^Host $([regex]::Escape($script:testIp))\s*$")).Count | Should -Be 1
@@ -902,8 +906,8 @@ Describe 'Ensure-SshConfigEntry' -Tag Unit {
     }
 
     It 'Replaces the entry when it points to a different key' {
-        Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User php-workstation", "    IdentityFile $($script:keyB)")
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User shared-account", "    IdentityFile $($script:keyB)")
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         $content = Get-Content -LiteralPath $script:configPath -Raw
         ([regex]::Matches($content, "(?m)^Host $([regex]::Escape($script:testIp))\s*$")).Count | Should -Be 1
@@ -912,8 +916,8 @@ Describe 'Ensure-SshConfigEntry' -Tag Unit {
 
     It 'Rewrites an IdentityFile that uses backslashes with forward slashes' {
         $keyABackslash = $script:keyA -replace '/', '\'
-        Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User php-workstation", "    IdentityFile $keyABackslash")
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User shared-account", "    IdentityFile $keyABackslash")
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         $content = Get-Content -LiteralPath $script:configPath -Raw
         $content | Should -Not -Match ([regex]::Escape($keyABackslash))
@@ -922,7 +926,7 @@ Describe 'Ensure-SshConfigEntry' -Tag Unit {
 
     It 'Replaces a host block that has no IdentityFile line' {
         Set-Content -LiteralPath $script:configPath -Value @("Host $($script:testIp)", "    User someone-else")
-        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'php-workstation' -IdentityFile $script:keyA
+        Ensure-SshConfigEntry -RemoteHostIp $script:testIp -RemoteUser 'shared-account' -IdentityFile $script:keyA
 
         $content = Get-Content -LiteralPath $script:configPath -Raw
         ([regex]::Matches($content, "(?m)^Host $([regex]::Escape($script:testIp))\s*$")).Count | Should -Be 1
@@ -1593,12 +1597,12 @@ Describe 'Set-DockerSSHEnvironment when the workstation or user changes' -Tag Un
         $a = New-TestSessionState -Location 'REMOTE@10.0.0.1'
         $a.Flags.UseDirectSsh = $true
         Set-DockerSSHEnvironment -State $a
-        $env:DOCKER_HOST | Should -Be 'ssh://php-workstation@10.0.0.1'
+        $env:DOCKER_HOST | Should -Be "ssh://$($a.RemoteUser)@10.0.0.1"
 
         $b = New-TestSessionState -Location 'REMOTE@10.0.0.2'
         $b.Flags.UseDirectSsh = $true
         Set-DockerSSHEnvironment -State $b
-        $env:DOCKER_HOST | Should -Be 'ssh://php-workstation@10.0.0.2'
+        $env:DOCKER_HOST | Should -Be "ssh://$($b.RemoteUser)@10.0.0.2"
     }
 
     It 'Uses the key of the CURRENT user in DOCKER_SSH_OPTS' {
@@ -1612,7 +1616,7 @@ Describe 'Set-DockerSSHEnvironment when the workstation or user changes' -Tag Un
     }
 
     It 'Clears a leftover ssh:// DOCKER_HOST when a Docker context is used' {
-        $env:DOCKER_HOST = 'ssh://php-workstation@10.0.0.1'
+        $env:DOCKER_HOST = 'ssh://shared-account@10.0.0.1'
         $s = New-TestSessionState -Location 'REMOTE@10.0.0.2'
         $s.Flags.UseDirectSsh = $false
         Set-DockerSSHEnvironment -State $s
@@ -1724,7 +1728,7 @@ Describe 'Get-SshFailureKind' -Tag Unit {
         @{ Text = 'ssh: Could not resolve hostname wks: No such host is known.'; Expected = 'Unreachable' }
         @{ Text = 'Renci.SshNet.Common.SshOperationTimeoutException: Socket read operation has timed out'; Expected = 'Unreachable' }
         @{ Text = 'System.Net.Sockets.SocketException: Der angegebene Host ist unbekannt.'; Expected = 'Unreachable' }
-        @{ Text = 'php-workstation@10.0.0.5: Permission denied (publickey,password).'; Expected = 'AuthFailed' }
+        @{ Text = 'shared-account@10.0.0.5: Permission denied (publickey,password).'; Expected = 'AuthFailed' }
         @{ Text = 'Renci.SshNet.Common.SshAuthenticationException: Permission denied (password).'; Expected = 'AuthFailed' }
         @{ Text = 'Host key verification failed.'; Expected = 'HostKeyChanged' }
         @{ Text = 'something completely different'; Expected = 'Unknown' }
@@ -2183,7 +2187,7 @@ Describe 'Get-ImpactContainerLabelArgs' -Tag Unit {
 Describe 'Build-DockerRunCommand port binding, labels and custom params' -Tag Unit {
     BeforeAll {
         $script:b3Local  = New-TestSessionState -UserName 'alice' -Password 'secret' -SelectedRepo 'IMPACTncd_Germany'
-        $script:b3Remote = New-TestSessionState -UserName 'alice' -Password 'secret' -Location 'REMOTE@10.152.14.124'
+        $script:b3Remote = New-TestSessionState -UserName 'alice' -Password 'secret' -Location 'REMOTE@192.0.2.24'
         $script:b3Common = @{
             ImageName      = 'test-image'
             ProjectRoot    = 'C:\repos\IMPACTncd_Germany'
@@ -2385,7 +2389,7 @@ Describe 'Remove-SshConfigHostBlock (Match, Include and comments after the block
         Set-Content -Path $c3Config -Value @(
             '# IMPACT Docker GUI - auto-generated entry for remote workstation'
             'Host 10.0.0.5'
-            '    User php-workstation'
+            '    User shared-account'
             '    IdentityFile "C:/Users/x/.ssh/id_ed25519_x"'
             'Match host *.example.org'
             '    User admin'
@@ -2401,7 +2405,7 @@ Describe 'Remove-SshConfigHostBlock (Match, Include and comments after the block
     It 'Stops at an Include line and keeps it' {
         Set-Content -Path $c3Config -Value @(
             'Host 10.0.0.5'
-            '    User php-workstation'
+            '    User shared-account'
             'Include ~/.ssh/config.d/*'
         )
         Remove-SshConfigHostBlock -ConfigPath $c3Config -HostPattern '10.0.0.5' | Should -BeTrue
@@ -2411,7 +2415,7 @@ Describe 'Remove-SshConfigHostBlock (Match, Include and comments after the block
     It 'Keeps a comment that introduces the next Host block' {
         Set-Content -Path $c3Config -Value @(
             'Host 10.0.0.5'
-            '    User php-workstation'
+            '    User shared-account'
             ''
             '# my GitHub settings'
             'Host github.com'
@@ -2421,7 +2425,7 @@ Describe 'Remove-SshConfigHostBlock (Match, Include and comments after the block
         $text = Get-Content -Path $c3Config -Raw
         $text | Should -Match '# my GitHub settings'
         $text | Should -Match 'Host github\.com'
-        $text | Should -Not -Match 'php-workstation'
+        $text | Should -Not -Match 'shared-account'
     }
 
     It 'Handles a config file that has only one line' {
@@ -2454,15 +2458,15 @@ Describe 'Ensure-SshConfigEntry (quoted IdentityFile, backup, no output)' -Tag U
     }
 
     It 'Writes the IdentityFile path in double quotes' {
-        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'php-workstation' -IdentityFile $c3Key -ConfigPath $c3Config
+        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'shared-account' -IdentityFile $c3Key -ConfigPath $c3Config
         $lines = @(Get-Content -Path $c3Config)
         $lines | Should -Contain "    IdentityFile `"$c3KeyNorm`""
     }
 
     It 'Reads its own quoted entry back and does not rewrite it on the next call' {
-        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'php-workstation' -IdentityFile $c3Key -ConfigPath $c3Config
+        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'shared-account' -IdentityFile $c3Key -ConfigPath $c3Config
         $before = Get-Content -Path $c3Config -Raw
-        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'php-workstation' -IdentityFile $c3Key -ConfigPath $c3Config
+        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'shared-account' -IdentityFile $c3Key -ConfigPath $c3Config
         (Get-Content -Path $c3Config -Raw) | Should -BeExactly $before
         @(Get-ChildItem -Path $c3Dir -Filter 'config.impact-backup-*').Count | Should -Be 0
     }
@@ -2471,10 +2475,10 @@ Describe 'Ensure-SshConfigEntry (quoted IdentityFile, backup, no output)' -Tag U
         Set-Content -Path $c3Config -Value @(
             '# IMPACT Docker GUI - auto-generated entry for remote workstation'
             "Host $c3Ip"
-            '    User php-workstation'
+            '    User shared-account'
             "    IdentityFile $c3KeyNorm"
         )
-        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'php-workstation' -IdentityFile $c3Key -ConfigPath $c3Config
+        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'shared-account' -IdentityFile $c3Key -ConfigPath $c3Config
         $lines = @(Get-Content -Path $c3Config)
         $lines | Should -Contain "    IdentityFile `"$c3KeyNorm`""
         $lines | Should -Not -Contain "    IdentityFile $c3KeyNorm"
@@ -2486,21 +2490,21 @@ Describe 'Ensure-SshConfigEntry (quoted IdentityFile, backup, no output)' -Tag U
         Set-Content -Path $c3Config -Value @(
             '# IMPACT Docker GUI - auto-generated entry for remote workstation'
             "Host $c3Ip"
-            '    User php-workstation'
+            '    User shared-account'
             '    IdentityFile /does/not/exist/id_old'
         )
-        $out = @(Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'php-workstation' -IdentityFile $c3Key -ConfigPath $c3Config)
+        $out = @(Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'shared-account' -IdentityFile $c3Key -ConfigPath $c3Config)
         $out.Count | Should -Be 0
     }
 
     It 'Backs up the file before replacing a Host block the user wrote' {
         Set-Content -Path $c3Config -Value @(
             "Host $c3Ip"
-            '    User php-workstation'
+            '    User shared-account'
             '    ProxyJump jumphost.example.org'
             '    IdentityFile /does/not/exist/id_other'
         )
-        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'php-workstation' -IdentityFile $c3Key -ConfigPath $c3Config
+        Ensure-SshConfigEntry -RemoteHostIp $c3Ip -RemoteUser 'shared-account' -IdentityFile $c3Key -ConfigPath $c3Config
         $backups = @(Get-ChildItem -Path $c3Dir -Filter 'config.impact-backup-*')
         $backups.Count | Should -Be 1
         (Get-Content -LiteralPath $backups[0].FullName -Raw) | Should -Match 'ProxyJump jumphost\.example\.org'
@@ -2752,7 +2756,7 @@ Describe 'Test-WorkstationIpAddress and Get-DotEnvValue' -Tag Unit {
     It 'Accepts normal IPv4 addresses' {
         InModuleScope 'IMPACT_Docker_GUI' {
             Test-WorkstationIpAddress -Address '192.168.1.100' | Should -BeTrue
-            Test-WorkstationIpAddress -Address '10.152.14.124' | Should -BeTrue
+            Test-WorkstationIpAddress -Address '192.0.2.24' | Should -BeTrue
             Test-WorkstationIpAddress -Address '0.0.0.0' | Should -BeTrue
             Test-WorkstationIpAddress -Address '255.255.255.255' | Should -BeTrue
         }
@@ -2845,17 +2849,17 @@ Describe 'Repair-SshConfigIdentityFileQuoting (all sections of the ssh config)' 
         Set-Content -Path $c3rConfig -Value @(
             '# IMPACT Docker GUI - auto-generated entry for remote workstation'
             'Host 10.0.0.5'
-            '    User php-workstation'
+            '    User shared-account'
             "    IdentityFile $c3rKeyNorm"
             '    IdentitiesOnly yes'
             ''
             '# IMPACT Docker GUI - auto-generated entry for remote workstation'
             'Host 10.0.0.9'
-            '    User php-workstation'
+            '    User shared-account'
             "    IdentityFile `"$c3rKeyNorm`""
             '    IdentitiesOnly yes'
         )
-        Ensure-SshConfigEntry -RemoteHostIp '10.0.0.9' -RemoteUser 'php-workstation' -IdentityFile $c3rKey -ConfigPath $c3rConfig
+        Ensure-SshConfigEntry -RemoteHostIp '10.0.0.9' -RemoteUser 'shared-account' -IdentityFile $c3rKey -ConfigPath $c3rConfig
         $lines = @(Get-Content -Path $c3rConfig)
         $lines | Should -Not -Contain "    IdentityFile $c3rKeyNorm"
         @($lines | Where-Object { $_ -eq "    IdentityFile `"$c3rKeyNorm`"" }).Count | Should -Be 2
@@ -3140,14 +3144,14 @@ Describe 'Ensure-SshConfigEntry when the ssh config cannot be backed up' -Tag Un
     It 'Keeps the user''s Host block and logs an error that explains the manual fix' {
         $original = @(
             'Host 198.51.100.77'
-            '    User php-workstation'
+            '    User shared-account'
             '    ProxyJump jumphost.example.org'
             '    IdentityFile /does/not/exist/id_other'
         )
         Set-Content -Path $c3rConfig -Value $original
         Mock Backup-SshConfigFile { $null } -ModuleName 'IMPACT_Docker_GUI'
         Mock Write-Log { } -ModuleName 'IMPACT_Docker_GUI'
-        $out = @(Ensure-SshConfigEntry -RemoteHostIp '198.51.100.77' -RemoteUser 'php-workstation' -IdentityFile $c3rKey -ConfigPath $c3rConfig)
+        $out = @(Ensure-SshConfigEntry -RemoteHostIp '198.51.100.77' -RemoteUser 'shared-account' -IdentityFile $c3rKey -ConfigPath $c3rConfig)
         $out.Count | Should -Be 0
         (Get-Content -Path $c3rConfig) | Should -Be $original
         Should -Invoke Write-Log -ModuleName 'IMPACT_Docker_GUI' -Times 1 -ParameterFilter { $Level -eq 'Error' -and $Message -match 'Remote Docker may fail' -and $Message -match 'IdentitiesOnly yes' }
@@ -3921,17 +3925,17 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             synthDir     = @('$synthDir = Get-YamlPathValue -State $State -YamlPath $simDesign -Key ''synthpop_dir'' -BaseDir $baseDirForYaml')
             # The key file: first line LOCAL, second line REMOTE (see the next check).
             sshKeyPath   = @('$sshKeyPath = $State.Paths.SshPrivate',
-                             '$sshKeyPath = "/home/$($State.RemoteUser)/.ssh/id_ed25519_$($State.UserName)"')
-            # User id and group id: 1000 to begin with; on the workstation they are
-            # replaced by the ids of the workstation user.
-            containerUid = @('$containerUid = ''1000''', '$containerUid = $uidOut.Trim()')
-            containerGid = @('$containerGid = ''1000''', '$containerGid = $gidOut.Trim()')
+                             '$sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey')
+            # User id and group id: from Get-ContainerUserNumbers (1000 and 1000 in LOCAL,
+            # the ids of the workstation account in REMOTE).
+            containerUid = @('$containerUid = $userNumbers.Uid')
+            containerGid = @('$containerGid = $userNumbers.Gid')
         }
 
         # One complete statement that must be in the code of the Start button exactly
         # once: it decides WHICH of the two key files is used. LOCAL must take the key
         # file on this PC.
-        $expectedKeyChoice = 'if ($State.ContainerLocation -eq ''LOCAL'') { $sshKeyPath = $State.Paths.SshPrivate } else { $sshKeyPath = "/home/$($State.RemoteUser)/.ssh/id_ed25519_$($State.UserName)" }'
+        $expectedKeyChoice = 'if ($State.ContainerLocation -eq ''LOCAL'') { $sshKeyPath = $State.Paths.SshPrivate } else { $sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey }'
 
         $script:guardCalls.Count | Should -BeGreaterThan 0 -Because $script:guardReason
         foreach ($call in $script:guardCalls) {
@@ -3958,5 +3962,166 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             $keyChoice = @($ifStatements | Where-Object { (Get-GuardCompactText $_.Extent.Text) -ceq (Get-GuardCompactText $expectedKeyChoice) })
             $keyChoice.Count | Should -Be 1 -Because "the code of the Start button must contain this statement exactly once, unchanged: $expectedKeyChoice  (it makes LOCAL use the key file on this PC)"
         }
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  One function each for the address, the account paths and the user numbers
+#  (New-RemoteHostString, Get-RemoteAccountPaths, Get-ContainerUserNumbers).
+#  The values come from these three functions only, so that a later version can
+#  take them from the site settings in one place.
+# ═══════════════════════════════════════════════════════════════════════════════
+Describe 'New-RemoteHostString' -Tag Unit {
+    It 'Puts the account and the address together as account@address' {
+        New-RemoteHostString -RemoteUser 'shared-account' -Address '192.0.2.10' | Should -BeExactly 'shared-account@192.0.2.10'
+    }
+
+    It 'Gives the same text as before for an empty account' {
+        # Before this function the text was built as "$user@$ip"; an empty user gave '@<ip>'.
+        New-RemoteHostString -RemoteUser $null -Address '192.0.2.10' | Should -BeExactly '@192.0.2.10'
+    }
+}
+
+Describe 'Get-RemoteAccountPaths' -Tag Unit {
+    It 'Gives the home folder /home/<account>' {
+        (Get-RemoteAccountPaths -RemoteUser 'shared-account').Home | Should -BeExactly '/home/shared-account'
+    }
+
+    It 'Puts the repository folder below the home folder' {
+        $paths = Get-RemoteAccountPaths -RemoteUser 'shared-account'
+        $paths.RepoBase | Should -BeLike '/home/shared-account/*/Repositories'
+    }
+
+    It 'Gives the key file of the person with -UserName, and none without it' {
+        (Get-RemoteAccountPaths -RemoteUser 'shared-account' -UserName 'alice').SshKey | Should -BeExactly '/home/shared-account/.ssh/id_ed25519_alice'
+        (Get-RemoteAccountPaths -RemoteUser 'shared-account').SshKey | Should -BeNullOrEmpty
+    }
+
+    It 'Gives the same text as before for an empty account and an empty user name' {
+        # Before this function the paths were built as "/home/$user/..."; empty values gave '/home//...'.
+        $paths = Get-RemoteAccountPaths -RemoteUser $null -UserName $null
+        $paths.Home   | Should -BeExactly '/home/'
+        $paths.SshKey | Should -BeExactly '/home//.ssh/id_ed25519_'
+    }
+}
+
+Describe 'Get-ContainerUserNumbers' -Tag Unit {
+    BeforeAll {
+        # Pester can only mock commands that exist. On a machine without OpenSSH a
+        # throw-away global 'ssh' function stands in; it is removed again in AfterAll.
+        $script:userNumbersSshStubAdded = $false
+        if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
+            function global:ssh { throw 'ssh stub: this call should have been mocked' }
+            $script:userNumbersSshStubAdded = $true
+        }
+    }
+
+    AfterAll {
+        if ($script:userNumbersSshStubAdded) { Remove-Item -Path Function:\ssh -ErrorAction SilentlyContinue }
+    }
+
+    It 'Gives 1000 and 1000 in LOCAL without any ssh call' {
+        Mock ssh { throw 'no ssh call expected in LOCAL' } -ModuleName 'IMPACT_Docker_GUI'
+        $state = New-TestSessionState -Location 'LOCAL'
+        $numbers = Get-ContainerUserNumbers -State $state
+        $numbers.Uid | Should -BeExactly '1000'
+        $numbers.Gid | Should -BeExactly '1000'
+        Should -Invoke ssh -ModuleName 'IMPACT_Docker_GUI' -Times 0 -Exactly
+    }
+
+    It 'Gives the numbers of the workstation account in REMOTE' {
+        # The mock answers 'id -u' and 'id -g' like the workstation and sets the exit code 0.
+        Mock ssh {
+            $global:LASTEXITCODE = 0
+            if ($args -contains 'id -u') { return '1234' }
+            if ($args -contains 'id -g') { return '5678' }
+        } -ModuleName 'IMPACT_Docker_GUI'
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.10'
+        $state.RemoteHost = 'shared-account@192.0.2.10'
+        $numbers = Get-ContainerUserNumbers -State $state
+        $numbers.Uid | Should -BeExactly '1234'
+        $numbers.Gid | Should -BeExactly '5678'
+        # Both calls go to the remote target with the session's key and no password prompt.
+        Should -Invoke ssh -ModuleName 'IMPACT_Docker_GUI' -Times 2 -Exactly -ParameterFilter {
+            ($args -contains 'shared-account@192.0.2.10') -and ($args -contains 'BatchMode=yes')
+        }
+    }
+
+    It 'Keeps 1000 and 1000 when ssh fails' {
+        Mock ssh { $global:LASTEXITCODE = 255; return $null } -ModuleName 'IMPACT_Docker_GUI'
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.10'
+        $numbers = Get-ContainerUserNumbers -State $state
+        $numbers.Uid | Should -BeExactly '1000'
+        $numbers.Gid | Should -BeExactly '1000'
+    }
+
+    It 'Keeps 1000 and 1000 when ssh throws, with a warning in the log' {
+        Mock ssh { throw 'connection broke' } -ModuleName 'IMPACT_Docker_GUI'
+        Mock Write-Log { } -ModuleName 'IMPACT_Docker_GUI'
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.10'
+        $numbers = Get-ContainerUserNumbers -State $state
+        $numbers.Uid | Should -BeExactly '1000'
+        $numbers.Gid | Should -BeExactly '1000'
+        Should -Invoke Write-Log -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $Message -like 'Could not detect remote uid/gid*' }
+    }
+}
+
+Describe 'Workstation paths and the remote target come from one function each' -Tag Unit {
+    # A guard that reads the code: it fails when a workstation home path ("/home/$...")
+    # is put together outside Get-RemoteAccountPaths, or when $State.RemoteHost gets a
+    # value other than the result of New-RemoteHostString or $null. Paths inside the
+    # container (/home/rstudio/...) are not workstation paths and are allowed.
+    BeforeAll {
+        $root = Join-Path $PSScriptRoot '..' 'current_version'
+        $script:guardFiles = @(
+            (Join-Path $root 'IMPACT_Docker_GUI.psm1'),
+            (Join-Path $root 'IMPACT_Docker_GUI_v2.ps1')
+        )
+        # The name of the function around an AST node ('' at the top level of the file).
+        function Get-EnclosingFunctionName {
+            param($Node)
+            $p = $Node.Parent
+            while ($p) {
+                if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $p.Name }
+                $p = $p.Parent
+            }
+            return ''
+        }
+    }
+
+    It 'Puts workstation home paths together only in Get-RemoteAccountPaths' {
+        $offending = foreach ($file in $script:guardFiles) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+            $strings = $ast.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and
+                $n.Value -match '^/home/\$'
+            }, $true)
+            foreach ($s in $strings) {
+                if ((Get-EnclosingFunctionName $s) -ne 'Get-RemoteAccountPaths') {
+                    "$(Split-Path $file -Leaf) line $($s.Extent.StartLineNumber): $($s.Extent.Text)"
+                }
+            }
+        }
+        @($offending) | Should -BeNullOrEmpty -Because 'workstation paths must come from Get-RemoteAccountPaths'
+    }
+
+    It 'Sets $State.RemoteHost only from New-RemoteHostString or to $null' {
+        $offending = foreach ($file in $script:guardFiles) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+            $assignments = $ast.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $n.Left -is [System.Management.Automation.Language.MemberExpressionAst] -and
+                $n.Left.Member.Extent.Text -eq 'RemoteHost'
+            }, $true)
+            foreach ($a in $assignments) {
+                $right = $a.Right.Extent.Text.Trim()
+                if ($right -ne '$null' -and $right -notmatch '^New-RemoteHostString\b') {
+                    "$(Split-Path $file -Leaf) line $($a.Extent.StartLineNumber): $($a.Extent.Text)"
+                }
+            }
+        }
+        @($offending) | Should -BeNullOrEmpty -Because 'the remote target must come from New-RemoteHostString'
     }
 }

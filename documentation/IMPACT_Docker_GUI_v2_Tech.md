@@ -101,10 +101,10 @@ Entry point of the GUI script:
 SessionState (PSCustomObject)
 +-- UserName           [string]  GitHub username, lowercase (Resolve-GitHubUsernameInput)
 +-- Password           [string]  RStudio password (plain text in memory; PASSWORD env of the container)
-+-- RemoteHost         [string]  "php-workstation@<ip>" or $null
++-- RemoteHost         [string]  "<RemoteUser>@<ip>" (New-RemoteHostString) or $null
 +-- RemoteHostIp       [string]
-+-- RemoteUser         [string]  'php-workstation' (hard-coded default)
-+-- RemoteRepoBase     [string]  "/home/<RemoteUser>/Schreibtisch/Repositories"
++-- RemoteUser         [string]  the shared account (hard-coded default, a site value)
++-- RemoteRepoBase     [string]  the repository folder of <RemoteUser> (Get-RemoteAccountPaths)
 +-- ContainerLocation  [string]  'LOCAL' or 'REMOTE@<ip>'
 +-- SelectedRepo       [string]  Docker-safe repo name (ConvertTo-DockerSafeRepoName, local and remote)
 +-- ContainerName      [string]  "<SelectedRepo>_<UserName>"
@@ -414,7 +414,7 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 
 | Area | Implementation | Notes |
 |---|---|---|
-| **GitHub key on the workstation** | In remote mode the private key (no passphrase) is copied to `/home/php-workstation/.ssh/id_ed25519_<user>` and kept there; it is bind-mounted into the container and used for host-side pushes. | Everyone who can use the shared account, and root/docker-group users, can read every colleague's key and act as that person on GitHub (all repositories the account can access) until the key is deleted on GitHub. Documented for users in the [User Guide](IMPACT_Docker_GUI_v2_User.md#your-github-key-on-the-shared-workstation). A per-user account or a different credential model needs a maintainer decision. |
+| **GitHub key on the workstation** | In remote mode the private key (no passphrase) is copied to `/home/<RemoteUser>/.ssh/id_ed25519_<user>` and kept there; it is bind-mounted into the container and used for host-side pushes. | Everyone who can use the shared account, and root/docker-group users, can read every colleague's key and act as that person on GitHub (all repositories the account can access) until the key is deleted on GitHub. Documented for users in the [User Guide](IMPACT_Docker_GUI_v2_User.md#your-github-key-on-the-shared-workstation). A per-user account or a different credential model needs a maintainer decision. |
 | **RStudio password** | Plain text in memory and in the container's `PASSWORD` environment variable. | Readable with `docker inspect` by anyone with Docker access to that engine. It is also on the command line of the local `docker run` process (`-e PASSWORD=<value>`), so programs on this PC that can read process command lines, and command-line logging such as Defender for Endpoint, can see it. Not stored in the remote metadata, and never read from it; masked in logs; hidden in the info box; never printed to the console. The dialog requires a new password of at least 8 characters and warns against reusing the GitHub password. |
 | **RStudio network exposure** | LOCAL: `127.0.0.1:<port>`; REMOTE: all interfaces. | Plain HTTP. On the workstation the login page is reachable from the network. |
 | **Key transfer** | Private key over ssh **stdin**; plink password in a temp file (`-pwfile`, deleted in `finally`); docker login password over ssh stdin. | Not visible in process command lines. |
@@ -486,7 +486,7 @@ See [KNOWN_BUGS.md](KNOWN_BUGS.md) for open bugs. Design limitations:
 
 | Limitation | Details |
 |---|---|
-| Shared workstation account | Keys and RStudio passwords of all colleagues are readable within `php-workstation` (see Security). |
+| Shared workstation account | Keys and RStudio passwords of all colleagues are readable within `<RemoteUser>` (see Security). |
 | One container per repository and user | Name `<repo>_<user>`; two clones with the same folder name cannot run at the same time. |
 | One window per IMPACT instance | The UI is modal; long steps block the window (busy mode). |
 | Shared repository checkout on the workstation | All colleagues use the same folders; only a warning protects against two containers on one folder. |

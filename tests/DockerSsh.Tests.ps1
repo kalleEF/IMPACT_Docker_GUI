@@ -69,7 +69,9 @@ Describe 'SSH Connectivity to SSHD Container' -Tag 'DockerSsh' {
     }
 
     It 'Can list the fake repository directory' -Skip:$script:SkipSshTests {
-        $output = Invoke-SshCommand 'ls -a /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany'
+        # The repository folder of the test account, as the GUI computes it.
+        $repoBase = (Get-RemoteAccountPaths -RemoteUser 'testuser').RepoBase
+        $output = Invoke-SshCommand "ls -a $repoBase/IMPACTncd_Germany"
         ($output -join "`n") | Should -Match '\.git'
     }
 }

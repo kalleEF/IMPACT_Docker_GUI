@@ -1,4 +1,4 @@
-# IMPACT Docker GUI
+# 🐳 IMPACT Docker GUI
 
 A Windows tool for building, starting and stopping **IMPACT NCD Germany** RStudio Server containers, either locally with Docker Desktop or on the shared Linux workstation over SSH.
 
@@ -6,7 +6,7 @@ A Windows tool for building, starting and stopping **IMPACT NCD Germany** RStudi
 
 - Creates a personal SSH key for GitHub and for logging in to the workstation, and checks at every start that GitHub accepts it
 - Builds the Docker image from the model repository's `docker_setup` folder and starts an RStudio Server container
-- Works **locally** (Docker Desktop, RStudio reachable only from your PC) or **remotely** (Docker Engine on the workstation, account `php-workstation`)
+- Works **locally** (Docker Desktop, RStudio reachable only from your PC) or **remotely** (Docker Engine on the workstation, one shared account)
 - Mounts the repository into the container, so you edit the real files in RStudio in your browser
 - Optional Docker volumes for outputs and synthpop, copied back to your folders when you stop (volumes are deleted only after a successful copy)
 - When you stop, offers to commit and push your changes with your own GitHub identity and key, and tells you in the status line if your changes could not be checked or pushed

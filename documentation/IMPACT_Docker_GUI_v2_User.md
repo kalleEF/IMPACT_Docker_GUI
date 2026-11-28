@@ -125,7 +125,7 @@ In remote mode IMPACT writes this block to `C:\Users\<you>\.ssh\config` so that 
 ```
 # IMPACT Docker GUI - auto-generated entry for remote workstation
 Host <workstation-ip>
-    User php-workstation
+    User <shared account>
     IdentityFile "C:/Users/<you>/.ssh/id_ed25519_<username>"
     IdentitiesOnly yes
     StrictHostKeyChecking accept-new
@@ -266,29 +266,29 @@ If anything in this step fails or you cancel, IMPACT returns to **Step 4**.
 
 #### 5b. Remote
 
-1. **Key login test.** IMPACT tries to log in to the workstation account `php-workstation` with your key.
+1. **Key login test.** IMPACT tries to log in to the shared workstation account with your key. (This guide writes its name as `<shared account>`; the admin knows it.)
    - **Workstation not reachable**: check the network or VPN, that the workstation is on and that the IP is right. No password is asked in this case.
    - **Workstation identity changed**: the workstation presented a different SSH host key than last time. This is normal after a reinstall, but could also mean someone is intercepting the connection, so IMPACT will not send your password. Ask the admin. If the workstation was reinstalled, run `ssh-keygen -R <ip>` in PowerShell and start IMPACT again. If you logged in with the workstation password before, also run `Remove-SSHTrustedHost -HostName <ip>` in **PowerShell 7** (Start menu: **PowerShell 7 (x64)**, or type `pwsh` in a Command Prompt window); older Posh-SSH versions use `Remove-SSHTrustedHost -SSHHost <ip>`. The message shows both commands with the right address.
-2. **First time only: password.** If your key is not yet accepted, the window **Enter remote password** asks for the password of `php-workstation@<ip>` (ask the admin). IMPACT uses it once to install your public key on the workstation:
+2. **First time only: password.** If your key is not yet accepted, the window **Enter remote password** asks for the password of `<shared account>@<ip>` (ask the admin). IMPACT uses it once to install your public key on the workstation:
    - It uses the **Posh-SSH** module and offers to install it if it is missing (click **Yes**).
    - **Wrong password**: the message appears and the password window comes back. Cancel stops.
-   - **Password login not allowed**: the workstation does not accept password logins at all (the admin switched them off), so typing the password again will not help. Send your **public** key file `C:\Users\<you>\.ssh\id_ed25519_<username>.pub` (safe to share) to the admin and ask them to add it to the `php-workstation` account. Then start IMPACT again.
+   - **Password login not allowed**: the workstation does not accept password logins at all (the admin switched them off), so typing the password again will not help. Send your **public** key file `C:\Users\<you>\.ssh\id_ed25519_<username>.pub` (safe to share) to the admin and ask them to add it to the `<shared account>` account. Then start IMPACT again.
    - **Workstation identity changed** can also appear here: Posh-SSH keeps its own list of trusted workstations and refused the workstation's key. The message shows the `Remove-SSHTrustedHost` command to run in PowerShell 7 if the workstation was reinstalled.
    - PuTTY's `plink.exe` (version 0.77 or newer) is used only if Posh-SSH is not available.
    - Afterwards IMPACT checks that the key login works. If not: **SSH key setup failed** with details; contact the admin.
 3. **Key copy.** IMPACT copies your private key to `~/.ssh/id_ed25519_<username>` in the shared account (needed by git inside the container and for pushing at Stop). See [Your GitHub key on the shared workstation](#your-github-key-on-the-shared-workstation).
    - **SSH key copy failed**: the copy did not work. If the workstation still has the **same** key from an earlier session, IMPACT notices this and simply continues. Otherwise this box shows the details (and says so when an older, different copy of your key is still there, which GitHub would refuse). Check the network or VPN and try again; if it keeps happening, ask the admin whether the workstation's disk is full or the folder `~/.ssh` is not writable.
    - IMPACT also makes sure the account's `~/.ssh/known_hosts` file exists and contains a current host key of GitHub (needed when IMPACT pushes from the workstation at Stop). It compares the stored github.com keys with the fingerprints that GitHub publishes. Only if none of them matches does it replace the github.com lines, and only with freshly downloaded keys that match those fingerprints. Lines for other servers are never changed.
-4. **Repository list.** IMPACT lists the folders in `/home/php-workstation/Schreibtisch/Repositories`. Choose one and click **Select**.
+4. **Repository list.** IMPACT lists the folders in `/home/<shared account>/<repositories folder>`. Choose one and click **Select**.
    - **No repositories found**: the folder is empty; ask the admin to clone the repository there. If the message says the connection was lost, check the network.
    - Folder names with spaces, brackets or umlauts are accepted: IMPACT uses a cleaned-up name for the container and image (as in local mode). The folder on the workstation is not renamed.
    - **Unsupported Folder Name**: the folder name cannot be turned into a Docker name. Ask the admin to rename it using only letters, digits, `-` or `_`.
    - **Not a Model Repository**: the folder has no `docker_setup` folder. Choose the model repository (for example `IMPACTncd_Germany`).
 5. **Docker on the workstation.** IMPACT checks that Docker works there:
-   - **Docker Permission Denied (Remote)**: the admin must run `sudo usermod -aG docker php-workstation`.
+   - **Docker Permission Denied (Remote)**: the admin must run `sudo usermod -aG docker <shared account>`.
    - **Docker Engine Missing (Remote)**: Docker is not installed on the workstation (admin task).
    - Docker installed but not running: IMPACT offers to start it with `sudo systemctl start docker`. Type the sudo password **in the console window** when asked.
-   - A warning if `php-workstation` is not in the `docker` group.
+   - A warning if `<shared account>` is not in the `docker` group.
 
 > IMPACT adds the Docker contexts `local` and `remote-<ip>` and uses them only for its own commands, so your own `docker` commands and other Docker tools keep using your active context. One exception: if your active context points at a workstation (its name starts with `remote-`), IMPACT sets it back to `default`. In remote mode it does this only for the context of the selected workstation.
 
@@ -402,11 +402,11 @@ While IMPACT stops the container, copies the results and checks git, the window 
 
 **Please read this before using remote mode.**
 
-All colleagues use the **same** Linux account on the workstation (`php-workstation`). In remote mode IMPACT copies your **private** GitHub SSH key into that account, to `/home/php-workstation/.ssh/id_ed25519_<username>`. It is needed there so that git inside your container, and the push when you stop, can reach GitHub as you. The key has **no passphrase**, and it **stays there** after you stop the container.
+All colleagues use the **same** Linux account on the workstation (`<shared account>`). In remote mode IMPACT copies your **private** GitHub SSH key into that account, to `/home/<shared account>/.ssh/id_ed25519_<username>`. It is needed there so that git inside your container, and the push when you stop, can reach GitHub as you. The key has **no passphrase**, and it **stays there** after you stop the container.
 
 **What this means:**
 
-- Everyone who can use the `php-workstation` account (every colleague who uses IMPACT in remote mode, and anyone else who has that account's password), and anyone with administrator (root) or Docker rights on the workstation, **can read your key file**. The file permissions (only the account may read it) do not help, because they all *are* that account.
+- Everyone who can use the `<shared account>` account (every colleague who uses IMPACT in remote mode, and anyone else who has that account's password), and anyone with administrator (root) or Docker rights on the workstation, **can read your key file**. The file permissions (only the account may read it) do not help, because they all *are* that account.
 - With a copy of the key, someone can **act as you on GitHub over SSH**: read, push to and delete branches in **every repository your GitHub account can access**, not only IMPACT. GitHub shows such actions as yours. This works until you delete the key on GitHub.
 - The same applies to your **RStudio password**: colleagues using the account can read it from a running container. That is why you must choose a new password for RStudio.
 - In **local** mode your key stays on your PC (it is mounted read-only into your own container, which is reachable only from your PC).
@@ -451,7 +451,7 @@ ssh <workstation-ip> "rm -f ~/.ssh/id_ed25519_<username>"
 IMPACT reads only two lines of the file: `output_dir:` and `synthpop_dir:`.
 
 - **Local mode** needs Windows paths or paths relative to the repository: `output_dir: ./outputs` or `output_dir: C:\IMPACT\outputs`. That is why local mode uses `sim_design_local.yaml` by default.
-- **Remote mode** uses Linux paths on the workstation, for example `/mnt/Storage_1/IMPACT_Storage/Base/outputs`, or relative ones. `~/...` means `/home/php-workstation/...`.
+- **Remote mode** uses Linux paths on the workstation, for example `/srv/model-storage/Base/outputs`, or relative ones. `~/...` means `/home/<shared account>/...`.
 - Values may be in quotes (`"..."` or `'...'`). An empty value, `~` or `null` counts as "not set".
 - Network folders (`\\server\...`, mapped network drives) do not work in local mode. IMPACT refuses them with **Network Folder Not Supported** before the image build.
 
@@ -550,13 +550,13 @@ After the container is stopped, IMPACT looks at the repository (on your PC in lo
 | **Workstation not reachable** | Check the VPN/institute network, that the workstation is on and the IP address. |
 | **Workstation identity changed** | Ask the admin whether the workstation was reinstalled. If yes, run the commands shown in the message: `ssh-keygen -R <ip>` in PowerShell and, if you logged in with the password before, `Remove-SSHTrustedHost -HostName <ip>` in **PowerShell 7** (Start menu: **PowerShell 7 (x64)**, or type `pwsh` in a Command Prompt window). Then start IMPACT again. |
 | **Wrong password** | Check the workstation password (Caps Lock?). |
-| **Password login not allowed** | The workstation does not accept passwords. Send your public key file `C:\Users\<you>\.ssh\id_ed25519_<username>.pub` to the admin and ask them to add it to the `php-workstation` account. Then start IMPACT again. |
+| **Password login not allowed** | The workstation does not accept passwords. Send your public key file `C:\Users\<you>\.ssh\id_ed25519_<username>.pub` to the admin and ask them to add it to the `<shared account>` account. Then start IMPACT again. |
 | **Password bootstrap unavailable** | Posh-SSH could not be installed. Start IMPACT again and click Yes when it offers Posh-SSH; if the PowerShell Gallery is blocked, ask IT to install Posh-SSH or PuTTY 0.77 or newer. |
 | **SSH key setup failed** | The key could not be installed or still does not work. The message shows details; contact the admin. |
 | **SSH key copy failed** | Check the network or VPN and start IMPACT again. If it keeps happening, ask the admin whether the workstation's disk is full or `~/.ssh` is not writable. |
-| **No repositories found** | Ask the admin to clone the repository into `/home/php-workstation/Schreibtisch/Repositories`. |
+| **No repositories found** | Ask the admin to clone the repository into `/home/<shared account>/<repositories folder>`. |
 | **Unsupported Folder Name** / **Not a Model Repository** (remote) | Ask the admin to rename the folder (letters, digits, `-`, `_`), or choose the model repository (the folder that contains `docker_setup`). |
-| **Docker Permission Denied (Remote)** | The admin must run `sudo usermod -aG docker php-workstation`. |
+| **Docker Permission Denied (Remote)** | The admin must run `sudo usermod -aG docker <shared account>`. |
 | **Docker Daemon Start Failed** | Docker on the workstation could not be started. Ask the admin to run `sudo systemctl start docker` on the workstation, then choose **Remote Container** again. |
 | **SSH problem** (when clicking Start) | Follow the text: usually "check the VPN", or "close IMPACT and start it again" so the remote setup copies your key again. |
 | **Docker not reachable** (when clicking Start, remote) | IMPACT could log in to the workstation, but Docker there did not answer. Check the network or VPN, wait a minute and click Start again. If it keeps failing, ask the admin to check that Docker runs on the workstation. |
@@ -632,7 +632,7 @@ When you report a problem, send the log file and the footer line of the Containe
 - **Containers** are named `<repository>_<username>`, so colleagues never share a container.
 - **Volumes** are named `impactncd_output_<repository>_<username>` and `impactncd_synthpop_<repository>_<username>`.
 - **Ports**: every running container needs its own port from 8787 to 8799. IMPACT suggests the next free one, checks again when you click Start (and enters a free port if yours was taken) and once more right before starting. If all are taken, the status line says so and Start shows **No free port**.
-- **Repository folders** in `/home/php-workstation/Schreibtisch/Repositories` are shared by everyone. If someone else's container uses the same folder, **Repository already in use** warns you. Agree with your colleagues who works where.
+- **Repository folders** in `/home/<shared account>/<repositories folder>` are shared by everyone. If someone else's container uses the same folder, **Repository already in use** warns you. Agree with your colleagues who works where.
 - **Session details** (container, repository, user, port, volume mode; no password) are stored in `/tmp/impactncd/<container>.json` on the workstation and removed at Stop. The container itself also carries this information, so you can reconnect after closing IMPACT. Files written by older IMPACT versions may still contain an RStudio password: whenever IMPACT writes or removes its own file, it blanks the password in those older files. The files themselves are kept, because colleagues who still use an older version need their port and volume mode.
 - **Update together**: do not stop a running container with an older IMPACT version than the one that started it. Older versions use other names for the Docker volumes, so with **Use Docker Volumes** they do not copy your results back; the results stay in the volumes until the current version offers to copy them at the next Start (**Earlier results found**). Everyone should switch to a new IMPACT version at the same time (see [Known bugs](KNOWN_BUGS.md)).
 - **Keys and passwords**: see [Your GitHub key on the shared workstation](#your-github-key-on-the-shared-workstation).
@@ -662,16 +662,16 @@ The workstation uses **Docker Engine**, so containers can use all of the machine
    ```
 2. **Allow the shared account to use Docker:**
    ```bash
-   sudo usermod -aG docker php-workstation
+   sudo usermod -aG docker <shared account>
    ```
    The account must log out and back in. Note that Docker access on Linux is equivalent to root access.
-3. **Check** as `php-workstation`:
+3. **Check** as `<shared account>`:
    ```bash
    docker version
    docker run --rm hello-world
    ```
-4. **Repositories**: clone each model repository into `/home/php-workstation/Schreibtisch/Repositories/<name>`. Simple folder names (letters, digits, `-`, `_`) are best. IMPACT turns other names into a Docker-safe name for the container and image; a name with nothing usable left is refused (**Unsupported Folder Name**).
-5. **SSH**: the first login of each colleague uses the `php-workstation` password, so password login must be allowed for that account. Afterwards their keys are in `~/.ssh/authorized_keys` (comment `IMPACT_<username>`). If password login is switched off, colleagues see **Password login not allowed** and send you their public key file (`id_ed25519_<username>.pub`); add it to `~/.ssh/authorized_keys` of `php-workstation`.
+4. **Repositories**: clone each model repository into `/home/<shared account>/<repositories folder>/<name>`. Simple folder names (letters, digits, `-`, `_`) are best. IMPACT turns other names into a Docker-safe name for the container and image; a name with nothing usable left is refused (**Unsupported Folder Name**).
+5. **SSH**: the first login of each colleague uses the `<shared account>` password, so password login must be allowed for that account. Afterwards their keys are in `~/.ssh/authorized_keys` (comment `IMPACT_<username>`). If password login is switched off, colleagues see **Password login not allowed** and send you their public key file (`id_ed25519_<username>.pub`); add it to `~/.ssh/authorized_keys` of `<shared account>`.
 6. **Ports 8787-8799** must be reachable from the colleagues' PCs.
 7. Optional: `docker_setup/.env` in a repository may contain Docker registry credentials (for example `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`). When a remote build fails, IMPACT logs in with them and retries. The login is stored in the shared account's `~/.docker/config.json`.
 
@@ -681,7 +681,7 @@ The workstation uses **Docker Engine**, so containers can use all of the machine
 - `~/.ssh/id_ed25519_<username>`: each colleague's **private** key (see [Your GitHub key on the shared workstation](#your-github-key-on-the-shared-workstation)).
 - `~/.ssh/id_ed25519_<username>.pub`: each colleague's public key.
 - Permissions: the home folder is made not writable by others (`chmod go-w`), `~/.ssh` is set to 700 and `~/.ssh/authorized_keys` to 600.
-- `~/.ssh/known_hosts`: created if missing. The github.com entries are compared with GitHub's published key fingerprints; if none of them matches (for example only GitHub's old RSA key is stored), the github.com lines are replaced by freshly scanned keys that match those fingerprints. Other lines are never changed. If host-side pushes still fail with "REMOTE HOST IDENTIFICATION HAS CHANGED" for github.com, run `ssh-keygen -R github.com` once as `php-workstation` and tell the maintainer (GitHub may have changed its keys, and IMPACT then needs the new fingerprints).
+- `~/.ssh/known_hosts`: created if missing. The github.com entries are compared with GitHub's published key fingerprints; if none of them matches (for example only GitHub's old RSA key is stored), the github.com lines are replaced by freshly scanned keys that match those fingerprints. Other lines are never changed. If host-side pushes still fail with "REMOTE HOST IDENTIFICATION HAS CHANGED" for github.com, run `ssh-keygen -R github.com` once as `<shared account>` and tell the maintainer (GitHub may have changed its keys, and IMPACT then needs the new fingerprints).
 - `/tmp/impactncd/*.json`: session details of running containers (no passwords). In files written by older IMPACT versions, IMPACT blanks the RStudio password but keeps the file.
 - `~/.docker/config.json`: the registry login from `docker_setup/.env`, if a remote build needed one (see step 7).
 
@@ -706,7 +706,7 @@ The workstation uses **Docker Engine**, so containers can use all of the machine
 | **rsync** | A file copy program; used to copy results out of the volumes. |
 | **Posh-SSH** | A PowerShell module used for the first password login to the workstation. |
 | **plink.exe** | PuTTY's command-line SSH program; a fallback when Posh-SSH is not available. |
-| **Remote user** | The shared Linux account on the workstation: `php-workstation`. |
+| **Remote user** | The shared Linux account on the workstation, written `<shared account>` in this guide. |
 | **Container name** | `<repository>_<username>`, for example `IMPACTncd_Germany_jdoe`. |
 
 ---

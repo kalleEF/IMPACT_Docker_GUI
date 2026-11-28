@@ -291,6 +291,105 @@ function Get-RemoteHostString {
     return $State.RemoteHostIp
 }
 
+function New-RemoteHostString {
+    <#
+    .SYNOPSIS
+        The SSH target "<account>@<address>" for the workstation.
+    .DESCRIPTION
+        The ONLY place that puts the account name and the workstation address together.
+        Select-Location stores the result in $State.RemoteHost; ssh, docker (DOCKER_HOST)
+        and git use it from there (see Get-RemoteHostString).
+    .PARAMETER RemoteUser
+        The account on the workstation.
+    .PARAMETER Address
+        The address of the workstation, for example 192.0.2.10.
+    .EXAMPLE
+        New-RemoteHostString -RemoteUser 'shared-account' -Address '192.0.2.10'
+        # -> 'shared-account@192.0.2.10'
+    #>
+    param(
+        # Empty values are allowed and give the same text as before this function existed
+        # (for example '@192.0.2.10' without an account).
+        [AllowNull()][AllowEmptyString()][string]$RemoteUser,
+        [AllowNull()][AllowEmptyString()][string]$Address
+    )
+    return "$RemoteUser@$Address"
+}
+
+function Get-RemoteAccountPaths {
+    <#
+    .SYNOPSIS
+        The folders and files of an account on the workstation.
+    .DESCRIPTION
+        The ONLY place that knows how the folders of a workstation account are laid out.
+        Returns an object with:
+          Home      the home folder, /home/<account>
+          RepoBase  the folder that holds the model repositories of the account
+          SshKey    the copy of the person's private GitHub key in the account,
+                    <home>/.ssh/id_ed25519_<GitHub user name> ($null without -UserName)
+        Every other function and the GUI script take these paths from here.
+    .PARAMETER RemoteUser
+        The account on the workstation.
+    .PARAMETER UserName
+        The GitHub user name of the person; only needed for SshKey.
+    .EXAMPLE
+        (Get-RemoteAccountPaths -RemoteUser 'shared-account').Home
+        # -> '/home/shared-account'
+    #>
+    param(
+        # Empty values are allowed and give the same text as before this function existed.
+        [AllowNull()][AllowEmptyString()][string]$RemoteUser,
+        [AllowNull()][AllowEmptyString()][string]$UserName
+    )
+    $accountHome = "/home/$RemoteUser"
+    return [pscustomobject]@{
+        Home     = $accountHome
+        RepoBase = "$accountHome/Schreibtisch/Repositories"
+        SshKey   = if ($PSBoundParameters.ContainsKey('UserName')) { "$accountHome/.ssh/id_ed25519_$UserName" } else { $null }
+    }
+}
+
+function Get-ContainerUserNumbers {
+    <#
+    .SYNOPSIS
+        The user and group number that the container's user rstudio gets (USERID and GROUPID).
+    .DESCRIPTION
+        The ONLY place that decides the user numbers of a container. Returns a hashtable
+        with Uid and Gid (both text).
+        LOCAL: 1000 and 1000. Docker Desktop runs the containers in its own Linux layer,
+        where these numbers are fine.
+        REMOTE: the numbers of the SSH account on the workstation ('id -u' and 'id -g' over
+        SSH). Then the container's rstudio user owns files with the same numbers as the
+        account, and the container does not change the owner of mounted files (especially
+        .git). If the numbers cannot be read, 1000 and 1000 stay, with a warning in the log.
+    .PARAMETER State
+        The session state (ContainerLocation, Paths.SshPrivate and the remote target).
+    #>
+    param([pscustomobject]$State)
+    $containerUid = '1000'
+    $containerGid = '1000'
+    if ($State.ContainerLocation -like 'REMOTE@*') {
+        try {
+            $remoteHost = Get-RemoteHostString -State $State
+            $sshKey = $State.Paths.SshPrivate
+            $idSshArgs = @('-n', '-i', $sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=15', $remoteHost)
+            $uidOut = (& ssh @idSshArgs 'id -u' 2>$null)
+            $gidOut = (& ssh @idSshArgs 'id -g' 2>$null)
+            # $LASTEXITCODE is the exit code of the second ssh call ('id -g').
+            if ($LASTEXITCODE -eq 0 -and $uidOut -match '^\d+$') {
+                $containerUid = $uidOut.Trim()
+                $containerGid = $gidOut.Trim()
+                Write-Log "Remote host user uid=$containerUid gid=$containerGid" 'Info'
+            }
+        } catch {
+            # Kept as before: if only the group number fails, the user number found
+            # above stays and the group number stays 1000.
+            Write-Log "Could not detect remote uid/gid, defaulting to 1000:1000: $($_.Exception.Message)" 'Warn'
+        }
+    }
+    return @{ Uid = $containerUid; Gid = $containerGid }
+}
+
 function Set-DockerSSHEnvironment {
     param([pscustomobject]$State)
     if ($State.ContainerLocation -like 'REMOTE@*') {
@@ -380,7 +479,7 @@ function Test-RemoteSSHKeyFiles {
     $remoteHost = Get-RemoteHostString -State $State
     Write-Log "Checking remote SSH key on $remoteHost" 'Info'
     $localKeyPath = $State.Paths.SshPrivate
-    $remoteKeyPath = "/home/$($State.RemoteUser)/.ssh/id_ed25519_$($State.UserName)"
+    $remoteKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey
     $remoteIp = if ($State.RemoteHostIp) { $State.RemoteHostIp } else { $remoteHost }
 
     # One ssh call whose remote command ALWAYS prints a marker once it runs on
@@ -1029,7 +1128,7 @@ function Get-YamlPathValue {
     # folder layout is assumed elsewhere in this tool. Local mode is left unchanged on purpose:
     # Test-AndCreateDirectory rejects such Linux-style paths there with a clear message.
     if ($State.ContainerLocation -like 'REMOTE@*' -and $State.RemoteUser -and $value -match '^~/') {
-        $value = "/home/$($State.RemoteUser)" + $value.Substring(1)
+        $value = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).Home + $value.Substring(1)
     }
     Write-Log "Raw YAML value for '$Key': $value" 'Debug'
 
@@ -3441,10 +3540,10 @@ function Select-Location {
                 Write-Log 'NonInteractive: RemoteHostIp not pre-set for remote mode.' 'Error'
                 return 'cancel'
             }
-            $State.RemoteHost = "$($State.RemoteUser)@$($State.RemoteHostIp)"
-            $State.RemoteRepoBase = if ($State.RemoteRepoBase) { $State.RemoteRepoBase } else { "/home/$($State.RemoteUser)/Schreibtisch/Repositories" }
+            $State.RemoteHost = New-RemoteHostString -RemoteUser $State.RemoteUser -Address $State.RemoteHostIp
+            $State.RemoteRepoBase = if ($State.RemoteRepoBase) { $State.RemoteRepoBase } else { (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase }
         } else {
-            $State.RemoteRepoBase = "/home/$($State.RemoteUser)/Schreibtisch/Repositories"
+            $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
         }
         return 'next'
     }
@@ -3541,7 +3640,7 @@ function Select-Location {
         $State.ContainerLocation = 'LOCAL'
         $State.RemoteHost = $null
         $State.RemoteHostIp = $null
-        $State.RemoteRepoBase = "/home/$($State.RemoteUser)/Schreibtisch/Repositories"
+        $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
         Write-Log 'User selected LOCAL container location.' 'Info'
         $formConnection.DialogResult = [System.Windows.Forms.DialogResult]::Yes
         $formConnection.Close()
@@ -3563,8 +3662,8 @@ function Select-Location {
             return
         }
         $State.RemoteHostIp = $userProvidedIP
-        $State.RemoteHost = "$($State.RemoteUser)@$userProvidedIP"
-        $State.RemoteRepoBase = "/home/$($State.RemoteUser)/Schreibtisch/Repositories"
+        $State.RemoteHost = New-RemoteHostString -RemoteUser $State.RemoteUser -Address $userProvidedIP
+        $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
         $State.ContainerLocation = "REMOTE@$userProvidedIP"
         Write-Log "User selected REMOTE container location at IP=$userProvidedIP." 'Info'
         $formConnection.DialogResult = [System.Windows.Forms.DialogResult]::No
@@ -4289,6 +4388,9 @@ Export-ModuleMember -Function @(
     'Ensure-PowerShell7'
     # SSH / Docker helpers
     'Get-RemoteHostString'
+    'New-RemoteHostString'
+    'Get-RemoteAccountPaths'
+    'Get-ContainerUserNumbers'
     'Set-DockerSSHEnvironment'
     'Get-DockerContextArgs'
     'Get-DockerCredentialsFromDotEnv'

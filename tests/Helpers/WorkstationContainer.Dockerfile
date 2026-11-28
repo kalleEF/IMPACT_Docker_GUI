@@ -53,15 +53,15 @@ RUN groupadd -g 999 docker 2>/dev/null || true && \
 RUN mkdir -p /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/docker_setup && \
     mkdir -p /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs && \
     # Production-like storage mount paths
-    mkdir -p /mnt/Storage_1/IMPACT_Storage/Base/outputs && \
-    mkdir -p /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop && \
+    mkdir -p /srv/model-storage/Base/outputs && \
+    mkdir -p /srv/model-storage/Base/inputs/synthpop && \
     # sim_design.yaml with absolute POSIX paths
-    echo "output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs" \
+    echo "output_dir: /srv/model-storage/Base/outputs" \
         > /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
-    echo "synthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop" \
+    echo "synthpop_dir: /srv/model-storage/Base/inputs/synthpop" \
         >> /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
     chown -R testuser:testuser /home/testuser/Schreibtisch && \
-    chown -R testuser:testuser /mnt/Storage_1
+    chown -R testuser:testuser /srv/model-storage
 
 # ── Initialize fake git repo ────────────────────────────────────────────────
 RUN git config --global --add safe.directory '*' && \

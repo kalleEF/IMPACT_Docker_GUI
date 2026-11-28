@@ -53,7 +53,7 @@ function Ensure-RemotePreparation {
     $remoteUser = $State.RemoteUser
     $remoteHost = $State.RemoteHost
     $remoteIp   = $State.RemoteHostIp
-    $remoteRepoBase = if ($State.RemoteRepoBase) { $State.RemoteRepoBase } else { "/home/$remoteUser/Schreibtisch/Repositories" }
+    $remoteRepoBase = if ($State.RemoteRepoBase) { $State.RemoteRepoBase } else { (Get-RemoteAccountPaths -RemoteUser $remoteUser).RepoBase }
     $State.RemoteRepoBase = $remoteRepoBase
 
     $sshArgs = @(
@@ -2547,30 +2547,13 @@ function Show-ContainerManager {
         $State.Paths.OutputDir = $outputDir
         $State.Paths.SynthpopDir = $synthDir
 
-        # Resolve the actual uid/gid of the host user so the container's rstudio
-        # user matches.  This prevents the container from changing ownership of
-        # bind-mounted files (especially .git) to a different uid.  The Rocker
-        # image remaps rstudio to the USERID/GROUPID we pass.  On Windows/local
-        # Docker Desktop, 1000:1000 is fine (Linux VM layer).  On a remote Linux
-        # workstation we query the real ids of the SSH user.
-        $containerUid = '1000'
-        $containerGid = '1000'
-        if ($State.ContainerLocation -like 'REMOTE@*') {
-            try {
-                $remoteHost = Get-RemoteHostString -State $State
-                $sshKey = $State.Paths.SshPrivate
-                $idSshArgs = @('-n', '-i', $sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=15', $remoteHost)
-                $uidOut = (& ssh @idSshArgs 'id -u' 2>$null)
-                $gidOut = (& ssh @idSshArgs 'id -g' 2>$null)
-                if ($LASTEXITCODE -eq 0 -and $uidOut -match '^\d+$') {
-                    $containerUid = $uidOut.Trim()
-                    $containerGid = $gidOut.Trim()
-                    Write-Log "Remote host user uid=$containerUid gid=$containerGid" 'Info'
-                }
-            } catch {
-                Write-Log "Could not detect remote uid/gid, defaulting to 1000:1000: $($_.Exception.Message)" 'Warn'
-            }
-        }
+        # The user and group number of the container's rstudio user: 1000 and 1000 in LOCAL,
+        # the numbers of the workstation account in REMOTE (see Get-ContainerUserNumbers in
+        # the module). Matching numbers keep the container from changing the owner of
+        # mounted files (especially .git).
+        $userNumbers = Get-ContainerUserNumbers -State $State
+        $containerUid = $userNumbers.Uid
+        $containerGid = $userNumbers.Gid
 
         # The port under which RStudio will be reachable: the number from the Port box.
         # The box cannot be empty at this point. Start has already stopped further up
@@ -2586,7 +2569,7 @@ function Show-ContainerManager {
         if ($State.ContainerLocation -eq 'LOCAL') {
             $sshKeyPath = $State.Paths.SshPrivate
         } else {
-            $sshKeyPath = "/home/$($State.RemoteUser)/.ssh/id_ed25519_$($State.UserName)"
+            $sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey
         }
 
         # Removes the volumes created by THIS click when the start fails further down.

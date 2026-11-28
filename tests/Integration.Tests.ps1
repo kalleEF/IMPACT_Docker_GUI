@@ -424,8 +424,8 @@ Describe 'Remote container flow with faked workstation paths' -Tag Integration {
         New-Item -ItemType Directory -Path $script:testDir -Force | Out-Null
         $script:yamlFile = Join-Path $script:testDir 'sim_design.yaml'
         Set-Content -Path $script:yamlFile -Value @"
-output_dir: /mnt/Storage_1/IMPACT_Storage/Base/outputs
-synthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop
+output_dir: /srv/model-storage/Base/outputs
+synthpop_dir: /srv/model-storage/Base/inputs/synthpop
 "@
     }
 
@@ -437,35 +437,35 @@ synthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop
         # Mock SSH so Get-YamlPathValue reads from the local file instead of SSHing
         Mock ssh { return (Get-Content $script:yamlFile -Raw) } -ModuleName 'IMPACT_Docker_GUI'
 
-        $state = New-TestSessionState -UserName 'remuser' -Location 'REMOTE@10.152.14.124'
-        $remoteRepoBase = '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany'
+        $state = New-TestSessionState -UserName 'remuser' -Location 'REMOTE@192.0.2.24'
+        $remoteRepoBase = '/home/shared-account/Repositories/IMPACTncd_Germany'
 
         $outputDir  = Get-YamlPathValue -State $state -YamlPath $script:yamlFile -Key 'output_dir'  -BaseDir $remoteRepoBase
         $synthDir   = Get-YamlPathValue -State $state -YamlPath $script:yamlFile -Key 'synthpop_dir' -BaseDir $remoteRepoBase
 
         # Absolute /mnt paths are returned as-is (not joined with BaseDir)
-        $outputDir  | Should -Be '/mnt/Storage_1/IMPACT_Storage/Base/outputs'
-        $synthDir   | Should -Be '/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop'
+        $outputDir  | Should -Be '/srv/model-storage/Base/outputs'
+        $synthDir   | Should -Be '/srv/model-storage/Base/inputs/synthpop'
     }
 
     It 'Test-AndCreateDirectory accepts remote absolute mount paths (mocked SSH)' {
         Mock ssh { return 'EXISTS' } -ModuleName 'IMPACT_Docker_GUI'
 
-        $state = New-TestSessionState -UserName 'remuser' -Location 'REMOTE@10.152.14.124'
-        $remoteOutput = '/mnt/Storage_1/IMPACT_Storage/Base/outputs'
-        $remoteSynth  = '/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop'
+        $state = New-TestSessionState -UserName 'remuser' -Location 'REMOTE@192.0.2.24'
+        $remoteOutput = '/srv/model-storage/Base/outputs'
+        $remoteSynth  = '/srv/model-storage/Base/inputs/synthpop'
 
         (Test-AndCreateDirectory -State $state -Path $remoteOutput -PathKey 'output_dir')   | Should -BeTrue
         (Test-AndCreateDirectory -State $state -Path $remoteSynth  -PathKey 'synthpop_dir') | Should -BeTrue
     }
 
     It 'Builds a complete docker run command for the remote workstation' {
-        $state = New-TestSessionState -UserName 'remuser' -Password 'RemPass!' -Location 'REMOTE@10.152.14.124'
+        $state = New-TestSessionState -UserName 'remuser' -Password 'RemPass!' -Location 'REMOTE@192.0.2.24'
         $state.SelectedRepo  = 'IMPACTncd_Germany'
         $state.ContainerName = 'IMPACTncd_Germany_remuser'
-        $state.RemoteUser    = 'php-workstation'
+        $state.RemoteUser    = 'shared-account'
 
-        $remoteRepoBase = '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany'
+        $remoteRepoBase = '/home/shared-account/Repositories/IMPACTncd_Germany'
 
         $args = Build-DockerRunCommand -State $state `
             -Port '8787' `
@@ -473,9 +473,9 @@ synthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop
             -HighCompute $true `
             -ImageName 'impactncd_germany' `
             -ProjectRoot  $remoteRepoBase `
-            -OutputDir    '/mnt/Storage_1/IMPACT_Storage/Base/outputs' `
-            -SynthpopDir  '/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop' `
-            -SshKeyPath   "/home/php-workstation/.ssh/id_ed25519_remuser"
+            -OutputDir    '/srv/model-storage/Base/outputs' `
+            -SynthpopDir  '/srv/model-storage/Base/inputs/synthpop' `
+            -SshKeyPath   "/home/shared-account/.ssh/id_ed25519_remuser"
 
         $joined = $args -join ' '
 
@@ -489,11 +489,11 @@ synthpop_dir: /mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop
         $joined | Should -Match '-m 384g'
 
         # Bind mounts point at the actual /mnt storage paths
-        $joined | Should -Match 'type=bind,source=/mnt/Storage_1/IMPACT_Storage/Base/outputs'
-        $joined | Should -Match 'type=bind,source=/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop'
+        $joined | Should -Match 'type=bind,source=/srv/model-storage/Base/outputs'
+        $joined | Should -Match 'type=bind,source=/srv/model-storage/Base/inputs/synthpop'
 
         # SSH key inside container
-        $joined | Should -Match 'source=/home/php-workstation/\.ssh/id_ed25519_remuser'
+        $joined | Should -Match 'source=/home/shared-account/\.ssh/id_ed25519_remuser'
         $joined | Should -Match 'target=/keys/id_ed25519_remuser'
     }
 }
@@ -607,7 +607,7 @@ Describe 'Build-DockerRunCommand end-to-end' -Tag Integration {
     }
 
     It 'Produces a valid docker run command for REMOTE with bind mounts and high compute' {
-        $state = New-TestSessionState -UserName 'remuser' -Password 'RemPass!' -Location 'REMOTE@10.152.14.124'
+        $state = New-TestSessionState -UserName 'remuser' -Password 'RemPass!' -Location 'REMOTE@192.0.2.24'
         $state.SelectedRepo = 'IMPACTncd_Germany'
         $state.ContainerName = 'impact-remuser'
 
@@ -616,17 +616,17 @@ Describe 'Build-DockerRunCommand end-to-end' -Tag Integration {
             -UseVolumes $false `
             -HighCompute $true `
             -ImageName 'impactncd_germany' `
-            -ProjectRoot '/home/php-workstation/Schreibtisch/Repositories/IMPACTncd_Germany' `
-            -OutputDir '/mnt/Storage_1/IMPACT_Storage/Base/outputs' `
-            -SynthpopDir '/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop' `
-            -SshKeyPath '/home/php-workstation/.ssh/id_ed25519_remuser'
+            -ProjectRoot '/home/shared-account/Repositories/IMPACTncd_Germany' `
+            -OutputDir '/srv/model-storage/Base/outputs' `
+            -SynthpopDir '/srv/model-storage/Base/inputs/synthpop' `
+            -SshKeyPath '/home/shared-account/.ssh/id_ed25519_remuser'
 
         $joined = $args -join ' '
 
         $joined | Should -Match '--cpus 32'
         $joined | Should -Match '-m 384g'
-        $joined | Should -Match 'type=bind,source=/mnt/Storage_1/IMPACT_Storage/Base/outputs'
-        $joined | Should -Match 'type=bind,source=/mnt/Storage_1/IMPACT_Storage/Base/inputs/synthpop'
+        $joined | Should -Match 'type=bind,source=/srv/model-storage/Base/outputs'
+        $joined | Should -Match 'type=bind,source=/srv/model-storage/Base/inputs/synthpop'
         $joined | Should -Not -Match 'impactncd_output_'  # no volume names in bind mode
     }
 }
@@ -1139,7 +1139,7 @@ Describe 'Test-RemoteSSHKeyFiles (mocked SSH)' -Tag Integration {
 
     It 'Reports LoginFailed when the workstation refuses the key' {
         Mock ssh {
-            'php-workstation@10.0.0.5: Permission denied (publickey,password).'
+            'shared-account@10.0.0.5: Permission denied (publickey,password).'
         } -ModuleName 'IMPACT_Docker_GUI'
 
         $state = New-TestSessionState -UserName 'sshuser' -Location 'REMOTE@10.0.0.5'
@@ -1615,7 +1615,7 @@ Describe 'Invoke-GitChangeDetection commit and push flow (mocked)' -Tag Integrat
         } -ModuleName 'IMPACT_Docker_GUI'
 
         $state = New-TestSessionState -UserName 'bob' -Location 'REMOTE@10.0.0.5'
-        $result = Invoke-GitChangeDetection -State $state -RepoPath '/home/php-workstation/repo' -IsRemote $true
+        $result = Invoke-GitChangeDetection -State $state -RepoPath '/home/shared-account/repo' -IsRemote $true
         $result.Outcome | Should -Be 'Pushed'
         $script:sshCalls.Count | Should -Be 2
 
@@ -1639,7 +1639,7 @@ Describe 'Invoke-GitChangeDetection commit and push flow (mocked)' -Tag Integrat
         } -ModuleName 'IMPACT_Docker_GUI'
 
         $state = New-TestSessionState -UserName 'bob' -Location 'REMOTE@10.0.0.5'
-        $result = Invoke-GitChangeDetection -State $state -RepoPath '/home/php-workstation/repo' -IsRemote $true
+        $result = Invoke-GitChangeDetection -State $state -RepoPath '/home/shared-account/repo' -IsRemote $true
         $result.Outcome | Should -Be 'PushFailed'
         $result.Success | Should -BeFalse
         $script:sshCalls.Count | Should -Be 2
@@ -2303,7 +2303,7 @@ Describe 'Git commit and push for a GitHub user name with an underscore' -Tag In
         Mock ssh { $script:usSshCalls += "$($args[-1])"; $global:LASTEXITCODE = 0; 'ok' } -ModuleName 'IMPACT_Docker_GUI'
 
         $state = New-TestSessionState -UserName 'jdoe_acme' -Location 'REMOTE@10.0.0.5'
-        $result = Invoke-GitChangeDetection -State $state -RepoPath '/home/php-workstation/repo' -IsRemote $true
+        $result = Invoke-GitChangeDetection -State $state -RepoPath '/home/shared-account/repo' -IsRemote $true
         $result.Outcome | Should -Be 'Pushed'
         $result.Success | Should -BeTrue
         $script:usSshCalls.Count | Should -Be 2
@@ -2334,7 +2334,7 @@ Describe 'Git commit and push for a GitHub user name with an underscore' -Tag In
         $state = New-TestSessionState -UserName 'x;rm' -Location 'REMOTE@10.0.0.5'
         $push = InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ s = $state } {
             param($s)
-            Invoke-GitPushWithImpactKey -State $s -RepoPath '/home/php-workstation/repo' -IsRemote $true -HasUpstream $true -Branch 'main'
+            Invoke-GitPushWithImpactKey -State $s -RepoPath '/home/shared-account/repo' -IsRemote $true -HasUpstream $true -Branch 'main'
         }
         $push.Success | Should -BeFalse
         $push.Output | Should -Match 'not a valid GitHub user name'
