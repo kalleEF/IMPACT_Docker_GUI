@@ -148,6 +148,26 @@ skip() {
     exit 77
 }
 
+# skip_when_sigpipe_is_ignored
+#   Ends the test as skipped when this shell was started with the signal PIPE
+#   ignored. Some CI runners start every step like that (GitHub's runners do).
+#   A program whose reader has ended then gets a write error instead of ending
+#   quietly, and bash cannot trap a signal that was ignored when it started, so
+#   a test of that behaviour cannot run there. A terminal on the workstation
+#   does not ignore the signal. To run such tests anyway, start them with
+#   "env --default-signal=PIPE" (coreutils 8.31 or newer), which switches the
+#   signal on again.
+skip_when_sigpipe_is_ignored() {
+    local mask
+    # SigIgn in /proc/<pid>/status is the set of ignored signals, as a
+    # hexadecimal number with one bit per signal; PIPE is signal 13, bit 12.
+    mask="$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$BASHPID/status" 2>/dev/null)"
+    [[ "$mask" =~ ^[0-9a-fA-F]+$ ]] || return 0
+    if (((16#$mask >> 12) & 1)); then
+        skip "the signal PIPE is ignored in this environment; start the tests with: env --default-signal=PIPE"
+    fi
+}
+
 # -----------------------------------------------------------------------------
 # Running commands
 # -----------------------------------------------------------------------------

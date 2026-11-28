@@ -383,6 +383,7 @@ fake_sshd_T() {
 # them, also with "set -o pipefail" (each test runs with it): a reader that
 # stopped early would lose the whole answer on Ubuntu 22.04.
 test_sshd_values_are_read_from_the_whole_output() {
+    skip_when_sigpipe_is_ignored
     fake_sshd_T 2222 2200
     # The stand-in really dies of SIGPIPE when its reader stops early.
     local status=0

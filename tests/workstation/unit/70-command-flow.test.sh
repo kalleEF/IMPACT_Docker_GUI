@@ -720,6 +720,7 @@ END
 # (Before, bash ended at once and its end-of-command work saw the code 0
 # of the last command, so the log said "ok".)
 test_a_closed_output_channel_ends_the_command_with_code_141() {
+    skip_when_sigpipe_is_ignored
     make_command chatty <<'END'
 impact_parse_args 'dry-run' '' '' "$@"
 echo "first line"

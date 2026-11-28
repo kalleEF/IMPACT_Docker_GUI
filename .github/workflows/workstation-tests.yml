@@ -180,8 +180,12 @@ jobs:
 
       # Step 7: the unit tests. They need no root rights and run as the
       # runner's own account, which also proves that.
+      # GitHub's runner starts every step with the signal PIPE ignored; a
+      # terminal on the workstation does not. "env --default-signal=PIPE"
+      # (coreutils 8.31 or newer) switches it on again for steps 7 to 10, so
+      # the tests see the signal as on the workstation.
       - name: Unit tests
-        run: bash tests/workstation/run-tests.sh unit
+        run: env --default-signal=PIPE bash tests/workstation/run-tests.sh unit
 
       # Step 8: the system tests run the real commands as root at their real
       # places. IMPACT_TEST_DISPOSABLE=yes confirms that the machine may be
@@ -190,7 +194,7 @@ jobs:
       - name: System tests
         run: |
           mkdir -p ci-logs
-          sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/run-tests.sh system 2>&1 | tee ci-logs/system.log
+          sudo env --default-signal=PIPE IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/run-tests.sh system 2>&1 | tee ci-logs/system.log
           # "PIPESTATUS[0]" is the exit code of the first command of the
           # line above (the tests), not of tee.
           exit "${PIPESTATUS[0]}"
@@ -201,7 +205,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           mkdir -p ci-logs
-          sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh 2>&1 | tee ci-logs/scenario.log
+          sudo env --default-signal=PIPE IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh 2>&1 | tee ci-logs/scenario.log
           exit "${PIPESTATUS[0]}"
 
       # Step 10: build the delivery archive as the administrator receives
@@ -216,7 +220,7 @@ jobs:
           sha256sum -c impact-workstation-*.tar.gz.sha256
           tar -xzf impact-workstation-*.tar.gz
           cd ..
-          sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh \
+          sudo env --default-signal=PIPE IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh \
             --from "$(ls -d "$PWD"/delivery/impact-workstation-*/)" 2>&1 | tee ci-logs/scenario-archive.log
           exit "${PIPESTATUS[0]}"
 
