@@ -597,13 +597,28 @@ test_a_tunnel_reaches_the_port_range_and_no_other_port() {
     local outside_pid=$!
     local -a SYS_SSH_OPTIONS=()
     sys__ssh_options
-    # The tunnel as the GUI starts it: -N no command, -L a local port to a
-    # port on the workstation itself.
-    ssh "${SYS_SSH_OPTIONS[@]}" -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
-        -i "$(sys_key_path alice)" -L 127.0.0.1:18787:127.0.0.1:8787 -L 127.0.0.1:18999:127.0.0.1:8999 \
-        "$ACC@127.0.0.1" </dev/null >"$TEST_TMP/tunnel.log" 2>&1 &
-    local tunnel_pid=$!
-    sleep 3
+    # The enrolment above reloads the SSH service. On a machine with systemd that
+    # happens a moment later, and a connection made during the reload is closed
+    # ("kex_exchange_identification: Connection closed"). So the test waits until
+    # the server answers again, and starts the tunnel a second time when the first
+    # one ended at once.
+    local tunnel_pid='' attempt
+    for attempt in 1 2; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            sys_ssh_answers && break
+            sleep 0.5
+        done
+        # The tunnel as the GUI starts it: -N no command, -L a local port to a
+        # port on the workstation itself.
+        ssh "${SYS_SSH_OPTIONS[@]}" -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+            -i "$(sys_key_path alice)" -L 127.0.0.1:18787:127.0.0.1:8787 -L 127.0.0.1:18999:127.0.0.1:8999 \
+            "$ACC@127.0.0.1" </dev/null >"$TEST_TMP/tunnel.log" 2>&1 &
+        tunnel_pid=$!
+        sleep 3
+        # "kill -0" only asks whether the process still runs.
+        kill -0 "$tunnel_pid" 2>/dev/null && break
+        printf 'attempt %s: the tunnel ended at once\n' "$attempt" >>"$TEST_TMP/tunnel-attempts.log"
+    done
     local allowed refused
     allowed="$(curl --noproxy '*' --silent --max-time 5 http://127.0.0.1:18787/ || true)"
     refused="$(curl --noproxy '*' --silent --max-time 5 http://127.0.0.1:18999/ || true)"

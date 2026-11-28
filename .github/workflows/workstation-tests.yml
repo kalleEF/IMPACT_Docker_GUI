@@ -196,7 +196,14 @@ jobs:
       - name: System tests
         run: |
           mkdir -p ci-logs
-          sudo env --default-signal=PIPE IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/run-tests.sh system 2>&1 | tee ci-logs/system.log
+          # IMPACT_TEST_BACKING_DIR: the two storage disks of the tests become mount points
+          # of their own (bind mounts of folders of this folder), as storage disks are on
+          # the workstation. IMPACT_TEST_TIMEOUT: the runner is slower than a workstation,
+          # so each test may take up to 15 minutes instead of 5.
+          sudo mkdir -p /home/runner/impact-test-backing
+          sudo env --default-signal=PIPE IMPACT_TEST_DISPOSABLE=yes IMPACT_TEST_TIMEOUT=900 \
+            IMPACT_TEST_BACKING_DIR=/home/runner/impact-test-backing \
+            bash tests/workstation/run-tests.sh system 2>&1 | tee ci-logs/system.log
           # "PIPESTATUS[0]" is the exit code of the first command of the
           # line above (the tests), not of tee.
           exit "${PIPESTATUS[0]}"

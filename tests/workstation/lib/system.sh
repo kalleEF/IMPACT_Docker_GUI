@@ -161,26 +161,36 @@ sys__fs_ok() {
 
 # sys_storage_up
 #   Makes /mnt/disk_a and /mnt/disk_b usable as storage disks: each must lie
-#   on ext4, xfs or btrfs. Where /mnt is on another kind of file system (in a
-#   container or a copy-on-write view), a folder of IMPACT_TEST_BACKING_DIR
-#   is mounted there ("bind mount": the same folder made visible at a second
-#   path). The storage roots themselves are created by the command under
-#   test or by the test.
+#   on ext4, xfs or btrfs, and each must be a disk of its own (a mount
+#   point), because impact-check names the disk "mounted at /mnt/disk_a" and
+#   tells a root on the system disk from a root on a storage disk.
+#   Where IMPACT_TEST_BACKING_DIR is set, a folder of it is mounted on each
+#   path ("bind mount": the same folder made visible at a second path), on
+#   every machine. That also holds where /mnt is itself on ext4 (the runner
+#   of GitHub Actions): there /mnt/disk_a would otherwise be a plain folder
+#   on "/", and the system disk and the storage disks would be one disk.
+#   Without IMPACT_TEST_BACKING_DIR the folders /mnt/disk_a and /mnt/disk_b
+#   are used as they are, when /mnt is on ext4, xfs or btrfs.
+#   The storage roots themselves are created by the command under test or
+#   by the test.
 #   Skips the test when no real file system is available.
 sys_storage_up() {
     sys_guard
     local disk
     for disk in disk_a disk_b; do
         mkdir -p -- "/mnt/$disk"
-        if ! sys__fs_ok "/mnt/$disk"; then
-            if [[ -z "${IMPACT_TEST_BACKING_DIR:-}" ]]; then
-                skip "/mnt is on no ext4, xfs or btrfs file system; set IMPACT_TEST_BACKING_DIR to a folder on one"
+        if [[ -n "${IMPACT_TEST_BACKING_DIR:-}" ]]; then
+            # "mountpoint -q" is quiet and succeeds when the path is a mount
+            # point; the test avoids a second mount on top of the first.
+            if ! mountpoint -q -- "/mnt/$disk"; then
+                mkdir -p -- "$IMPACT_TEST_BACKING_DIR/$disk"
+                if ! sys__fs_ok "$IMPACT_TEST_BACKING_DIR/$disk"; then
+                    skip "IMPACT_TEST_BACKING_DIR is on no ext4, xfs or btrfs file system"
+                fi
+                mount --bind -- "$IMPACT_TEST_BACKING_DIR/$disk" "/mnt/$disk"
             fi
-            mkdir -p -- "$IMPACT_TEST_BACKING_DIR/$disk"
-            if ! sys__fs_ok "$IMPACT_TEST_BACKING_DIR/$disk"; then
-                skip "IMPACT_TEST_BACKING_DIR is on no ext4, xfs or btrfs file system"
-            fi
-            mount --bind -- "$IMPACT_TEST_BACKING_DIR/$disk" "/mnt/$disk"
+        elif ! sys__fs_ok "/mnt/$disk"; then
+            skip "/mnt is on no ext4, xfs or btrfs file system; set IMPACT_TEST_BACKING_DIR to a folder on one"
         fi
         chown root:root "/mnt/$disk"
         chmod 755 "/mnt/$disk"

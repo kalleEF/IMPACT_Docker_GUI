@@ -187,7 +187,11 @@ sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh
 
 - The storage tests need `/mnt` on ext4, xfs or btrfs. Where `/mnt` lies on another kind of
   file system (for example inside a container), set `IMPACT_TEST_BACKING_DIR` to a folder on
-  ext4: the tests then mount two folders of it at `/mnt/disk_a` and `/mnt/disk_b`.
+  ext4: the tests then mount two folders of it at `/mnt/disk_a` and `/mnt/disk_b`. Set it
+  also where `/mnt` is on ext4 but is the system disk itself (a virtual machine with one
+  disk): without it, `/mnt/disk_a` and `/mnt/disk_b` are plain folders of the system disk, and
+  the tests of `impact-check` that expect each storage root on a disk of its own cannot hold.
+  The GitHub workflow sets it to a folder in the home folder of the runner.
 - The tests use an SSH server that runs already; otherwise they start one on `127.0.0.1`.
 - Docker: Docker must be installed (`impact-workstation-setup` checks its version). The tests
   that need a running Docker daemon are skipped where none answers.

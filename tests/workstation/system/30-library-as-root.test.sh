@@ -732,8 +732,11 @@ test_log_block_of_a_normal_run() {
     assert_contains "$block" '  + Pretend to enrol alice example'
     assert_contains "$block" '  key fingerprint: SHA256:example'
     assert_eq "root:root 600" "$(facts "$LOG_FILE")"
-    # Started by root directly, the account is root.
-    run_cmd "$TEST_SUITE_TMP/log-test"
+    # Started by root directly, the account is root. "env -u SUDO_USER"
+    # removes the variable that sudo sets: where the whole test run was
+    # started with "sudo" (as in GitHub Actions), SUDO_USER names the
+    # administrator of that run, and the log rightly names that account.
+    run_cmd env -u SUDO_USER "$TEST_SUITE_TMP/log-test"
     assert_contains "$(last_log_block)" 'account: root'
 }
 
