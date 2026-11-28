@@ -1414,6 +1414,22 @@ run_in_session() {
     printf '%s\n' "$2" | docker exec -i "$name" python3 /tmp/impact-test/rstudio_client.py run http://127.0.0.1:8787 rstudio /tmp/impact-test/code.R 2>&1
 }
 
+# wait_for_session_file SHORT PATH SECONDS: waits until the file PATH exists in the
+# container and is not empty, at most SECONDS seconds; returns 1 when it does not appear.
+# Why: the test client returns when it sees R's prompt, and on a slow machine it can see
+# the prompt from before the code and return while the code is still running. The R code
+# therefore writes its result file last, in one step (write a ".part" file, then rename
+# it), and the tests wait for that file before they read it.
+wait_for_session_file() {
+    local name tries
+    name="$(cname "$1")"
+    for ((tries = 0; tries < $3 * 2; tries++)); do
+        docker exec "$name" test -s "$2" 2> /dev/null && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
 group_session() {
     make_fixture session "$PERSON_UID" "$SHARED_GID"
     set_mounts session
@@ -1430,6 +1446,9 @@ group_session() {
     # The test client goes into the container with "docker cp" (no mount needed).
     docker exec "$name" mkdir -p /tmp/impact-test
     docker cp "$HERE/lib/rstudio_client.py" "$name:/tmp/impact-test/rstudio_client.py" > /dev/null
+    # The folder for the result files of the R session (it runs as rstudio, not as root):
+    # writable for everyone, with the sticky bit, like /tmp itself.
+    docker exec "$name" sh -c 'mkdir -p /tmp/impact-test/session && chmod 1777 /tmp/impact-test/session'
 
     # --- Password ---------------------------------------------------------------------
     # Rocker printed a random password into the log, because no PASSWORD was given.
@@ -1478,7 +1497,8 @@ group_session() {
                   project = if (is.null(project)) NA else project,
                   library = .libPaths()[1],
                   impact_uid = Sys.getenv('IMPACT_UID'), git_ssh = Sys.getenv('GIT_SSH_COMMAND'))
-        writeLines(paste0(names(info), '=', info), '/tmp/impact-test/session/info.txt')
+        writeLines(paste0(names(info), '=', info), '/tmp/impact-test/session/info.txt.part')
+        file.rename('/tmp/impact-test/session/info.txt.part', '/tmp/impact-test/session/info.txt')
     ")"
     if [[ "$out" == *"SESSION-RAN-FILE"* ]]; then
         ok "an R session starts through RStudio Server for rstudio and runs code"
@@ -1486,6 +1506,7 @@ group_session() {
         bad "an R session starts through RStudio Server for rstudio and runs code" "$out"
     fi
     local info
+    wait_for_session_file session /tmp/impact-test/session/info.txt 60
     info="$(in_container session cat /tmp/impact-test/session/info.txt 2>&1)"
     expect_contains "the R session runs with the user number $PERSON_UID" "$info" "uid=$PERSON_UID"
     expect_contains "the R session runs with the group number $SHARED_GID" "$info" "gid=$SHARED_GID"
@@ -1518,9 +1539,11 @@ group_session() {
             'installed'
         }, warning = function(w) paste('warning:', conditionMessage(w)),
            error = function(e) paste('error:', conditionMessage(e)))
-        writeLines(result, '/tmp/impact-test/session/install.txt')
+        writeLines(result, '/tmp/impact-test/session/install.txt.part')
+        file.rename('/tmp/impact-test/session/install.txt.part', '/tmp/impact-test/session/install.txt')
     ")"
     expect_contains "the session ran the installation" "$out" "SESSION-RAN-FILE"
+    wait_for_session_file session /tmp/impact-test/session/install.txt 180
     expect_equal "install.packages() from the session reports no warning and no error" "installed" \
         "$(in_container session cat /tmp/impact-test/session/install.txt 2>&1)"
     expect_equal "after the installation from the session, the package answers 42" "42" \

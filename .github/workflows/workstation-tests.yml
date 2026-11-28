@@ -150,9 +150,22 @@ jobs:
           fi
           sudo systemctl enable --now docker
           sudo docker version --format 'Docker server {{.Server.Version}}'
-          # A small image for the tests that start containers. It comes from
-          # the public mirror of Docker's official images.
-          sudo docker pull --quiet public.ecr.aws/docker/library/busybox:1.36
+          # A small image for the tests that start containers (they take any
+          # image that is on the machine). First from the public mirror of
+          # Docker's official images; that mirror sometimes answers "Rate
+          # exceeded", so each source is tried three times, with a pause that
+          # grows (5, 10, 20 seconds), and Docker Hub is the second source.
+          got=''
+          for source in public.ecr.aws/docker/library/busybox:1.36 docker.io/library/busybox:1.36; do
+            for pause in 5 10 20; do
+              if sudo docker pull --quiet "$source"; then got="$source"; break 2; fi
+              echo "The download of $source failed; next try in $pause seconds."
+              sleep "$pause"
+            done
+          done
+          # Without any image the Docker tests would only be skipped, so the job stops here.
+          if [ -z "$got" ]; then echo "No test image could be downloaded."; exit 1; fi
+          echo "Test image: $got"
 
       # Step 6: shellcheck reads every script and reports mistakes that bash
       # accepts (for example a variable without quotes). The files are kept
