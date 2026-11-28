@@ -54,9 +54,9 @@ IMPACT_Docker_GUI.psm1    (module: logging, state, SSH/Docker/YAML/git helpers,
 | UI | WinForms via `Add-Type`; one dark palette (`Initialize-ThemePalette`) and `Style-*` helpers. |
 | State | One `PSCustomObject` from `New-SessionState`, passed as `-State` everywhere. |
 | Docker access | Docker contexts passed explicitly with `--context` (`Get-DockerContextArgs`); local mode also sets `$env:DOCKER_CONTEXT` for the IMPACT process only; remote fallback `DOCKER_HOST=ssh://...` (`Flags.UseDirectSsh`). IMPACT creates the contexts `local` and `remote-<ip>` but never makes them the user's active (global) Docker context; an active `remote-*` context from older versions is reset to `default` (local preparation: any `remote-*` name; remote preparation: only `remote-<ip>` of the selected workstation). |
-| Remote execution | OpenSSH `ssh` with `BatchMode=yes`, `IdentitiesOnly=yes`, `StrictHostKeyChecking=accept-new`; Posh-SSH or plink only for the first password login. |
+| Remote execution | OpenSSH `ssh` with `BatchMode=yes`, `IdentitiesOnly=yes`, `StrictHostKeyChecking=accept-new`, as the person's own workstation account. No password is sent to the workstation: the administrator enrols each public key. |
 | Remote commands | Most remote commands print marker words (`IMPACT_KEY_OK`, `YAML_MISSING`, `__IMPACT_STATUS__`, ...) so "command ran and said no" can be told apart from "ssh failed". |
-| Session recovery | Docker labels on the container (authoritative) plus a small JSON file in `/tmp/impactncd/` on the workstation. |
+| Session recovery | Docker labels on the container (`impact.account`, `impact.github_user`, `impact.access`, `impact.repo_path`, the result folders); on the PC the tunnel records in `~/.impact_gui/tunnels.json`. |
 | Strict mode | `Set-StrictMode -Version Latest` in the module and the GUI script. Reading a missing hashtable key with dot notation throws, so optional `Metadata` keys are read with `['key']`. |
 | Wizard | `Invoke-ImpactGui` runs steps 1-6 in a loop; failures or Cancel in preparation go back to step 4, Back in the manager (only when no container is running) goes to step 4, Back in step 4 goes to step 2. A failed step 1 or 3 (or no location) sets `$script:ImpactExitCode = 1`; the script then exits with 1. Cancel in a dialog and Close end with 0. |
 
@@ -100,11 +100,11 @@ Entry point of the GUI script:
 ```
 SessionState (PSCustomObject)
 +-- UserName           [string]  GitHub username, lowercase (Resolve-GitHubUsernameInput)
-+-- Password           [string]  RStudio password (plain text in memory; PASSWORD env of the container)
++-- Password           [string]  RStudio password (plain text in memory; LOCAL: PASSWORD env of the container; REMOTE: set with chpasswd after the start)
 +-- RemoteHost         [string]  "<RemoteUser>@<ip>" (New-RemoteHostString) or $null
 +-- RemoteHostIp       [string]
-+-- RemoteUser         [string]  the shared account (hard-coded default, a site value)
-+-- RemoteRepoBase     [string]  the repository folder of <RemoteUser> (Get-RemoteAccountPaths)
++-- RemoteUser         [string]  the person's workstation account (box "Workstation account"; no default)
++-- RemoteRepoBase     [string]  REPO_BASE of the site settings, expanded for the account (Expand-ImpactRepoBase)
 +-- ContainerLocation  [string]  'LOCAL' or 'REMOTE@<ip>'
 +-- SelectedRepo       [string]  Docker-safe repo name (ConvertTo-DockerSafeRepoName, local and remote)
 +-- ContainerName      [string]  "<SelectedRepo>_<UserName>"
@@ -148,7 +148,7 @@ SessionState (PSCustomObject)
 | NonInteractive mode | `Enable-NonInteractiveMode`, `Disable-NonInteractiveMode`, `Test-NonInteractiveMode` |
 | Logging, build info, state | `Initialize-Logging`, `Write-Log`, `Get-BuildInfo` (Version from the `.psd1`, Built = `.psm1` LastWriteTime, Commit only if the module file is tracked by the git repo it sits in, `*` when the tool folder is dirty), `New-SessionState`, `Ensure-PowerShell7` |
 | SSH / Docker basics | `Get-RemoteHostString`, `Set-DockerSSHEnvironment` (rebuilds `DOCKER_SSH_OPTS` on every call; sets `DOCKER_HOST` only in direct-SSH mode; clears a leftover `ssh://` value otherwise; clears both in local mode), `Get-DockerContextArgs`, `Convert-PathToDockerFormat` (`C:\a\b` to `/c/a/b`) |
-| Remote helpers | `Test-RemoteSSHKeyFiles` (one ssh call; only the private key is required; records status and message), `Get-SshFailureKind` (HostKeyChanged / Unreachable / AuthFailed / Unknown from OpenSSH and Posh-SSH texts), `ConvertTo-RemoteRepoList`, `Write-RemoteContainerMetadata` (the `password` key is always empty; `umask 077`; path quoted with `ConvertTo-PosixShellLiteral`; also blanks passwords in older files, see [Security](#security-considerations)), `Read-RemoteContainerMetadata`, `Remove-RemoteContainerMetadata` (same clean-up), `Get-DockerCredentialsFromDotEnv` (`[string[]]` input), `Ensure-RemoteDockerLogin` (reads `<repo>/docker_setup/.env` on the workstation with a quoted `cat`; password via ssh stdin, registry passed unless Docker Hub, user/registry validated) |
+| Remote helpers | `Test-RemoteSSHKeyFiles` (one ssh call; only the private key is required; records status and message), `Get-SshFailureKind` (HostKeyChanged / Unreachable / AuthFailed / Unknown from OpenSSH texts and .NET exception names), `Get-DockerCredentialsFromDotEnv` (`[string[]]` input), `Ensure-RemoteDockerLogin` (reads `<repo>/docker_setup/.env` on the workstation with a quoted `cat`; password via ssh stdin, registry passed unless Docker Hub, user/registry validated) |
 | Container info, ports, errors | `Get-ContainerRuntimeInfo` (password and port from `docker inspect`, volume mode/folders/volume names/`RepoPath` from labels and mounts; `UseVolumes = $null` when unknown), `Get-NextAvailablePort` (8787-8799; returns 8787 even when every port is used, so callers check the result against the used list), `Test-PortValue` (ASCII digits only, at most 5, no leading zero, in range, `[int]::TryParse`), `Get-UsedPorts` (any host address in `:<port>->8787/tcp`), `Format-DockerError` |
 | YAML and folders | `Get-YamlPathValue` (single-line `key: value`; strips `"..."`/`'...'` with their escapes; empty, `~`, `null` give `$null`; `~/` becomes `/home/<RemoteUser>` in remote mode; relative paths are joined to `-BaseDir`; remote read prints a marker when the file is missing), `Test-AndCreateDirectory` (optional `-Create`, optional `-Reason [ref]` = EmptyPath, Missing, NetworkPathInLocalMode, PosixPathInLocalMode, Unreachable, CreateFailed; never creates without `-Create`; remote paths quoted with `ConvertTo-PosixShellLiteral`; `-LiteralPath` locally), `ConvertTo-PosixShellLiteral` (single-quotes a value for sh: `'` becomes `'\''`; exported because the GUI uses it) |
 | Git | `Get-GitRepositoryState` (optional `-Reason [ref]`), `Show-GitCommitDialog`, `Invoke-GitChangeDetection` (see [Git change detection](#git-change-detection)) |
@@ -172,7 +172,7 @@ SessionState (PSCustomObject)
 
 | Function | Purpose |
 |---|---|
-| `Ensure-RemotePreparation` | Key login probe, password bootstrap, key copy, known_hosts, repo list and folder checks, Docker context, remote Docker checks. |
+| `Ensure-RemotePreparation` | SSH config entry, key login probe ("Not enrolled on the workstation" on refusal), site settings and account numbers in one call, key copy, github.com in the account's known_hosts, repository list with "Add repository" and "Update docker_setup", Docker context, remote Docker checks. |
 | `Ensure-LocalPreparation` | Folder picker and checks, Docker Desktop start/wait, `local` context, `DOCKER_CONTEXT`. |
 | `Get-ContainerStatus` | Port scan, own containers, running check, leftover stopped container, recovery of password/port/volume details and the repository folder. |
 | `Show-ContainerManager` | Main window. Nested: `Get-DifferentLabelRepoPath`, `Set-ManagerBusy`, `Update-InfoBox`, `Invoke-ManagerButtonAction`; the Start and Stop code are the script blocks `$startClickBody` and `$stopClickBody`; inside Start: `Confirm-YamlFolder`, `ConvertTo-QuotedArgument`, `Invoke-StartImageBuild`. |
@@ -253,22 +253,15 @@ Local/Remote buttons, IP text box, Debug checkbox (sets `$script:GlobalDebugFlag
    - First `Repair-SshConfigIdentityFileQuoting` over the whole file: every unquoted `IdentityFile` value with whitespace gets double quotes, in every section. Values containing a quote, `#` or a backslash before a space are left alone. A section is IMPACT's when the marker comment `# IMPACT Docker GUI` is the last non-empty line above its `Host` line. Before a user-written line changes, `Backup-SshConfigFile` saves `config.impact-backup-<yyyyMMdd-HHmmss>[-N]` next to the file, or in `~/.impact_gui/ssh-config-backups`; without a copy only IMPACT's lines are repaired and an Error line gives the exact manual fix. Never throws.
    - The workstation block (`Host <ip>`; `IdentityFile=value` is also understood; `~` and `%d` are expanded before comparing) is replaced when its key path is unquoted with a space, points to a missing file or a different key, contains backslashes, or is missing. A user-written block is replaced only after a backup; without one it is kept and an Error line says that remote Docker may fail and names the lines to put there (`User`, quoted `IdentityFile`, `IdentitiesOnly yes`).
    - `Remove-SshConfigHostBlock` ends the block at the next `Host`, `Match` or `Include` line and keeps blank and comment lines in front of it. The new entry writes `IdentityFile "<path with forward slashes>"`. The function returns no output.
-2. Probe `ssh -n -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 <host> echo KEY_AUTH_OK`. On failure `Get-SshFailureKind`: Unreachable and HostKeyChanged stop **before** any password prompt (no password is sent to a host whose key changed). The HostKeyChanged box names `ssh-keygen -R <ip>` and, for Posh-SSH's own trust store, `Remove-SSHTrustedHost -HostName <ip>` (Posh-SSH 3.x) and `-SSHHost <ip>` (2.x).
-3. Password bootstrap (only when the key is refused):
-   - Password dialog, then **Posh-SSH** (offers `Install-Module Posh-SSH -Scope CurrentUser`): `New-SSHSession -AcceptKey`, upload of the public key to a temp file, install script (single-quoted here-string with `%%USERNAME%%` / `%%REMOTE_TEMP%%` replaced by `.Replace()`, line endings converted to LF; `set -eu` and `exec 2>&1`; `umask 077`; `chmod go-w` on the home folder; `.ssh` 700; `authorized_keys` 600; `chown "$ACTUAL_USER": ... || true`; removes old lines ending in `IMPACT_<user>` with an anchored `sed`; prints `SSH_KEY_COPIED`). Errors are classified by exception type (also of the inner exception):
-     - `SshAuthenticationException` with "No suitable authentication method": "Password login not allowed" (asks the user to send `<key>.pub` to the admin), no retry;
-     - other `SshAuthenticationException`: "Wrong password" and the preparation is re-run, so the dialog returns;
-     - `SshConnectionException` matching `Key exchange negotiation failed|HostKeyNotVerifiable|fingerprint|host key`: "Workstation identity changed" with both `Remove-SSHTrustedHost` forms;
-     - anything else: "SSH key setup failed" with the details. plink is not tried after a real Posh-SSH attempt (no second password send).
-   - **plink** only when Posh-SSH is not available: script converted to LF and piped to `plink -batch -ssh -pwfile <temp file> -hostkey <fp> ... <host> bash -s` (PuTTY 0.77+ for `-pwfile`). The `-hostkey` values are the SHA256 fingerprints of `ssh-keyscan -T 10 -t ed25519,ecdsa,rsa <ip> | ssh-keygen -l -f -` when at least one of them equals a fingerprint OpenSSH already trusts (`ssh-keygen -l -F <ip>`); otherwise only the trusted ones. Success needs exit 0 and `SSH_KEY_COPIED`.
-   - Afterwards the key login is verified once more ("SSH key setup failed" otherwise).
-4. Private key copy: the key text is piped to `ssh` on **stdin** (not on the command line): `umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && tr -d '\r' > <key>.tmp && chmod 600 ... && mv -f ... && echo PRIVATE_KEY_COPIED`. Without the marker the workstation runs `ssh-keygen -y -f <key> 2>/dev/null || echo KEY_UNREADABLE`; the first public-key line is compared with this PC's `.pub` (type and key, comment ignored). A match continues (Info); otherwise "SSH key copy failed" (last 3 lines of ssh output, an extra sentence when an older, different key is there) and `$false`.
-5. known_hosts on the workstation, one joined shell line: `touch ~/.ssh/known_hosts`; if `ssh-keygen -l -F github.com` shows one of GitHub's three published SHA256 fingerprints (`$ghFpArgs` in `Ensure-RemotePreparation`; **update them if GitHub rotates its keys**), nothing changes. Otherwise `ssh-keyscan -T 10 -t ed25519,ecdsa,rsa github.com` runs, each line is kept only if `ssh-keygen -l -f -` gives one of those fingerprints, and only if at least one line survived are all github.com lines (hashed ones too) removed with `ssh-keygen -R github.com` and the verified lines appended. Other hosts' lines are never touched; a failed or tampered scan leaves the file unchanged. Prints `KNOWN_HOSTS_OK` (Warn if missing). This PC's known_hosts is not copied there.
-6. Repo list: `find '<base>' -mindepth 1 -maxdepth 1 -xtype d ! -name '.*' -printf '%f\n'`; `ConvertTo-RemoteRepoList` drops ErrorRecords and blank lines. Empty list: "No repositories found" (or "lost the connection" on exit 255 / Unreachable). After the selection:
+2. Probe `ssh -n -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 <host> echo KEY_AUTH_OK`. On failure `Get-SshFailureKind`: Unreachable and HostKeyChanged get their own messages (the HostKeyChanged box names `ssh-keygen -R <ip>`). When the workstation answered and refused the key, `Show-ImpactKeyNotEnrolledDialog` explains that the account is not enrolled for this key, shows the public key with a copy button and names the next step (send it to the administrator); the preparation stops. No password is ever asked for or sent.
+3. Site settings (spec 6.2): `Get-ImpactRemoteSiteInfo` reads `/etc/impact/impact.conf` and the account's user number, the shared group number, the home folder and the group memberships in one SSH call (`ConvertFrom-ImpactSiteSettings`, `Test-ImpactGuiVersionAllowed`). A missing or invalid file stops with "Workstation not prepared"; a GUI below `MIN_GUI_VERSION` with "New IMPACT version needed"; an account outside the shared group with "Enrolment not finished". Messages name `ADMIN_CONTACT` (`Get-ImpactAdminContactText`). `RemoteRepoBase` becomes `REPO_BASE`, expanded for the account.
+4. Private key copy: the key text is piped to `ssh` on **stdin** (not on the command line): `umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && tr -d '\r' > <key>.tmp && chmod 600 ... && mv -f ... && echo PRIVATE_KEY_COPIED`. Without the marker the workstation runs `ssh-keygen -y -f <key> 2>/dev/null || echo KEY_UNREADABLE`; the first public-key line is compared with this PC's `.pub` (type and key, comment ignored). A match continues (Info); otherwise "SSH key copy failed" and `$false`. The copy is what git uses at Stop on the workstation and what the container mounts read-only.
+5. known_hosts of the account, one joined shell line: `touch ~/.ssh/known_hosts`; if `ssh-keygen -l -F github.com` shows one of GitHub's three published SHA256 fingerprints (`$ghFpArgs` in `Ensure-RemotePreparation`; **update them if GitHub rotates its keys**), nothing changes. Otherwise `ssh-keyscan -T 10 -t ed25519,ecdsa,rsa github.com` runs, each line is kept only if `ssh-keygen -l -f -` gives one of those fingerprints, and only if at least one line survived are all github.com lines removed with `ssh-keygen -R github.com` and the verified lines appended. Other hosts' lines are never touched. Prints `KNOWN_HOSTS_OK` (Warn if missing). The push at Stop uses this file.
+6. Repository list (spec 7.1): one SSH call (`Get-ImpactRepoScanCommand`) lists the folders under `REPO_BASE` with the `setup_version` of their `docker_setup/impact_model.json` and the models of `MODEL_DIR`; no end marker means a lost connection. The dialog always opens. "Add repository" runs `impact-get-repo`, "Update docker_setup" runs `impact-update-setup` (`Invoke-ImpactWorkstationCommand`, result line `IMPACT_RESULT ...`). After "Reconnect" in the first window the recorded repository is chosen without the dialog. After the selection:
    - `ConvertTo-DockerSafeRepoName` gives `SelectedRepo` and `ContainerName` (a changed name is logged at Warn); `Paths.RemoteRepo` keeps the real folder name. An empty safe name: "Unsupported Folder Name", `$false`.
    - `test -d '<repo>/docker_setup' && echo DOCKER_SETUP_OK || echo DOCKER_SETUP_MISSING`: MISSING gives "Not a Model Repository" and `$false`; no marker only logs a Warn.
-7. If `Metadata['DockerContextEnvSet']` is set (local prep ran earlier in the session), `$env:DOCKER_CONTEXT` is cleared first. Docker context `remote-<ip>` (`host=ssh://<host>`) is created if missing; failure sets `Flags.UseDirectSsh`. The global context is **not** switched; if it still points at `remote-<ip>` (older versions), it is reset to `default`.
-8. Remote `docker version` over ssh: permission denied on the socket ("ask the admin to run `sudo usermod -aG docker <user>`"), CLI missing ("Docker Engine Missing"), daemon down (offer `sudo systemctl start docker` in the console via `Start-Process ssh -t`), `groups` check.
+7. If `Metadata['DockerContextEnvSet']` is set (local prep ran earlier in the session), `$env:DOCKER_CONTEXT` is cleared first. `Set-ImpactDockerContext` creates the Docker context `remote-<ip>` (`host=ssh://<account>@<ip>`) when missing and corrects it when it still points to another account (for example the shared account of version 2.0); failure sets `Flags.UseDirectSsh`. The global context is **not** switched; if it still points at `remote-<ip>` (older versions), it is reset to `default`.
+8. Remote `docker version` over ssh: permission denied on the socket ("Enrolment not finished": the account must be in the group `docker`), CLI missing, daemon down. Each message names `ADMIN_CONTACT`; colleagues have no sudo, so IMPACT never offers to start Docker. The group memberships from step 3 are checked as well.
 
 ### Step 6: status (`Get-ContainerStatus`)
 
@@ -351,7 +344,7 @@ Saves and disables Start/Stop/Back/Close, sets `Metadata.Busy`, shows a status t
 ssh -i /home/rstudio/.ssh/id_ed25519_<u> -o IdentitiesOnly=yes -o UserKnownHostsFile=/home/rstudio/.ssh/known_hosts -o StrictHostKeyChecking=accept-new
 ```
 
-`Get-ContainerSshSetupCommand -UserName <u> -ContainerUid <uid> -ContainerGid <gid>`, run with `docker exec --user root <container> sh -c`:
+`Get-ContainerSshSetupCommand -UserName <u> -ContainerUid <uid> -ContainerGid <gid>`, run with `docker exec --user root <container> sh -c`. LOCAL:
 
 ```
 mkdir -p /home/rstudio/.ssh && chmod 700 /home/rstudio/.ssh
@@ -361,6 +354,14 @@ mkdir -p /home/rstudio/.ssh && chmod 700 /home/rstudio/.ssh
 && mv known_hosts.tmp known_hosts && chmod 644 known_hosts
 && chown -R <uid>:<gid> /home/rstudio/.ssh && echo KEY_FIXED
 ```
+
+REMOTE (`-Remote`): the image's start-up (`docker_setup` version 2, `git-identity.sh`) has already copied the key, stored GitHub's published host keys and set `core.sshCommand`, so the GUI only checks the result and writes nothing:
+
+```
+test -f /home/rstudio/.ssh/id_ed25519_<u> && test -s /home/rstudio/.ssh/known_hosts && echo KEY_FIXED
+```
+
+The `docker_setup` tests (`tests/docker_setup/run-tests.sh`) read these REMOTE lines from the module and run them against the real image.
 
 - The key is copied out of the read-only bind mount (which keeps host ownership) and CR characters from Windows are stripped.
 - GitHub's host keys are scanned **inside the container** at every start; older github.com lines are replaced, other lines kept. Inside the container the scanned github.com keys are not checked against GitHub's fingerprints (only the workstation step 5b.5 checks them). Because the scan replaces the github.com lines at every start, the container trusts what the network returns at each start (like `accept-new`), and a different github.com key returned at a later start is accepted there. The host's known_hosts plays no role, so `git pull` works even if the host never connected to github.com. A failed scan does not abort the chain (`|| true`); `accept-new` then records github.com on the first connection.
@@ -402,7 +403,7 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 4. Clean tree with Ahead > 0: "Unpushed commits" Yes/No, push only.
 5. Changes: `Show-GitCommitDialog` (CRLF-normalised list, no word wrap, both scroll bars; message required; Push ticked by default). Skip with Ahead > 0: a second "Unpushed commits" box offers to push the earlier commits only (NonInteractive: Skipped).
 6. Commit: `git add -A`, then `git diff --cached --quiet` decides "nothing to commit" (independent of git's language). Identity `-c user.name=<u> -c user.email=<u>@users.noreply.github.com` (only if the username matches `^[A-Za-z0-9][A-Za-z0-9_-]*$`, the same characters that `Resolve-GitHubUsernameInput` accepts; otherwise git's own identity settings are used and a Warn line is logged). Remote: the message travels base64-encoded (`printf '%s' '<b64>' | base64 -d | git commit -F -`).
-7. Push (`Invoke-GitPushWithImpactKey`): one attempt, only the IMPACT key (`-i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15`), `GIT_TERMINAL_PROMPT=0`, `git -c url.git@github.com:.pushInsteadOf=https://github.com/ push` (origin is **not** rewritten), `push -u origin HEAD` without upstream, refused on detached HEAD. Local: `GIT_SSH_COMMAND` set only for that push (POSIX-quoted, forward slashes) and restored in `finally`. Remote: the key is `~/.ssh/id_ed25519_<u>` in the shared account; a username that does not match `^[A-Za-z0-9][A-Za-z0-9_-]*$` is refused before ssh runs. There is no fallback to other keys or ssh-agent.
+7. Push (`Invoke-GitPushWithImpactKey`): one attempt, only the IMPACT key (`-i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15`), `GIT_TERMINAL_PROMPT=0`, `git -c url.git@github.com:.pushInsteadOf=https://github.com/ push` (origin is **not** rewritten), `push -u origin HEAD` without upstream, refused on detached HEAD. Local: `GIT_SSH_COMMAND` set only for that push (POSIX-quoted, forward slashes) and restored in `finally`. Remote: the key is `~/.ssh/id_ed25519_<u>` in the person's workstation account; a username that does not match `^[A-Za-z0-9][A-Za-z0-9_-]*$` is refused before ssh runs. There is no fallback to other keys or ssh-agent.
 8. Failures show the last 15 lines of git output; push failures add a hint from `Get-GitPushFailureHint` (detached HEAD: create a branch with RStudio's New Branch or `git switch -c`) and state that the commit is saved but not on GitHub.
 
 ---
@@ -426,16 +427,14 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 
 | Area | Implementation | Notes |
 |---|---|---|
-| **GitHub key on the workstation** | In remote mode the private key (no passphrase) is copied to `/home/<RemoteUser>/.ssh/id_ed25519_<user>` and kept there; it is bind-mounted into the container and used for host-side pushes. | Everyone who can use the shared account, and root/docker-group users, can read every colleague's key and act as that person on GitHub (all repositories the account can access) until the key is deleted on GitHub. Documented for users in the [User Guide](IMPACT_Docker_GUI_v2_User.md#your-github-key-on-the-shared-workstation). A per-user account or a different credential model needs a maintainer decision. |
+| **GitHub key on the workstation** | In remote mode the private key (no passphrase) is copied to `~/.ssh/id_ed25519_<user>` of the person's own workstation account and kept there; it is bind-mounted read-only into the container and used for the push at Stop. | Members of the group `docker` have root-level rights on the workstation and can read it. "Renew key" replaces the pair on the PC; the administrator enrols the new key. |
 | **RStudio password** | Plain text in memory. LOCAL: also in the container's `PASSWORD` environment variable on the person's own PC. REMOTE: not in the container's settings; set after the start-up through the encrypted connection with `chpasswd`, which keeps only a one-way code. Optionally remembered on the PC, encrypted for the Windows user. | LOCAL: readable with `docker inspect` on that PC and on the command line of the local `docker run` process. REMOTE: no readable copy on the workstation; colleagues with Docker rights can still enter a container without the password (spec 3.5). Never displayed by the GUI, masked in logs, never printed to the console. The dialogs require at least 8 characters without control characters and warn against reusing the GitHub password. |
-| **RStudio network exposure** | LOCAL: `127.0.0.1:<port>`; REMOTE: all interfaces. | Plain HTTP. On the workstation the login page is reachable from the network. |
-| **Key transfer** | Private key over ssh **stdin**; plink password in a temp file (`-pwfile`, deleted in `finally`); docker login password over ssh stdin. | Not visible in process command lines. |
-| **Host keys** | `StrictHostKeyChecking=accept-new` everywhere: unknown hosts are trusted on first contact, changed keys are refused. A changed workstation key stops before any password is sent (OpenSSH probe and Posh-SSH). plink gets `-hostkey` fingerprints only from keys that come with one OpenSSH already trusts. The workstation's github.com entries are checked against GitHub's three published SHA256 fingerprints (hard-coded in `Ensure-RemotePreparation`; update them if GitHub rotates its keys). Inside the container the scanned github.com keys are not checked against the fingerprints, and the scan replaces them at every start, so there a different github.com key is accepted at the next start (see [Inside the container](#inside-the-container-ssh-and-git-setup)). | Posh-SSH's `-AcceptKey` keeps its own trust store. No pinning of the workstation's own host key; for key types OpenSSH has not seen yet, the plink fallback trusts like `accept-new`. |
-| **Remote metadata** | `/tmp/impactncd/<container>.json`, `umask 077`. Each write and removal also runs `Get-RemoteMetadataCleanupCommand`: `grep -lZE` finds `/tmp/impactncd/*.json` files with a non-empty `"password"` value, and `sed -i -E` replaces only that value with `""` (JSON escapes handled; wrapped so it never fails). | Same shared account, so readable by colleagues; contains no password. Files of older versions are **kept** (older versions read port and volume mode from them on resume); only the password value is blanked, so the older code still finds the `password` key under StrictMode. This code writes the `password` key with an empty value, so older versions can read its files too. |
-| **authorized_keys clean-up** | Removes lines ending in `IMPACT_<user>` (anchored). | The same user on two PCs removes the other PC's key. |
+| **RStudio network exposure** | LOCAL: `127.0.0.1:<port>`. REMOTE with `ACCESS_MODE=tunnel`: `127.0.0.1:<workstation port>` on the workstation, reached from the PC through the SSH tunnel (`127.0.0.1:<PC port>` on the PC). `ACCESS_MODE=direct`: all interfaces, as in version 2.0. | Plain HTTP inside the encrypted tunnel; the forwarded port on the PC can be used by every program of that PC, so the RStudio password stays the barrier. |
+| **Key transfer** | Private key over ssh **stdin**; the RStudio password over the standard input of `docker exec -i ... chpasswd`; docker login password over ssh stdin. | Not visible in process command lines. |
+| **Host keys** | `StrictHostKeyChecking=accept-new` everywhere: unknown hosts are trusted on first contact, changed keys are refused. The account's github.com entries are checked against GitHub's three published fingerprints. Inside REMOTE containers the image checks github.com against GitHub's published keys (`git-identity.sh`). | The workstation's own key is trusted on first use. |
 | **Remote shell quoting** | Paths in remote commands (YAML, folders, build, git, metadata, `.env`) are quoted with `ConvertTo-PosixShellLiteral`, the repo list and `docker_setup` checks with the same `'\''` escaping; commit messages travel base64-encoded; `.env` user/registry are validated. | Paths built only from the validated GitHub user name (key files) are not quoted. |
 | **Docker socket** | Local: named pipe; remote: Docker over SSH. Docker group on Linux is root-equivalent. | |
-| **Container privileges** | `--rm`, `USERID/GROUPID` of the account, no `--privileged`. | |
+| **Container privileges** | `--rm`, no `--privileged`. LOCAL: `USERID/GROUPID`; REMOTE: `IMPACT_UID/IMPACT_GID` (the account and the shared group), Custom Params only from the allowed list. | |
 | **SSH config** | `~/.ssh/config` lines the user wrote are changed only after `Backup-SshConfigFile` saved a copy. | See [step 5b](#step-5b-remote-preparation-ensure-remotepreparation). |
 | **ssh-agent** | Never started elevated (no UAC prompt); optional. | |
 | **Log file** | Debug lines are always written to the file. | Contains paths and command lines, not the RStudio password. |
@@ -451,7 +450,7 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 5. **StrictMode guards**: optional `Metadata` keys are read with `['key']` or created before use; `PSObject.Properties['x']` before reading JSON properties.
 6. **Nothing destructive without confirmation or success**: volumes only after a successful copy, leftover volumes only after an explicit choice, Stop only after Yes, folders only after Yes.
 7. **Busy mode** for long blocking steps, always ended in `finally`.
-8. **Fallback chains**: Docker context, then `DOCKER_HOST`; Posh-SSH, then plink; main Dockerfile, then remote login retry, then prerequisite Dockerfile.
+8. **Fallback chains**: Docker context, then `DOCKER_HOST`; main Dockerfile, then remote login retry, then prerequisite Dockerfile.
 9. **Safety nets for unexpected errors**: `Invoke-ManagerButtonAction` around the Start and Stop code and an `Application.ThreadException` handler for every other window handler call `Show-ImpactUnexpectedError` (full details in the log, a plain message with the log path on screen). The entry point's `catch` handles everything else ("IMPACT - Fatal error").
 10. **Exit codes**: 0 for a normal end or Cancel, 1 for a failed wizard step or a fatal error, so `IMPACT.bat` pauses only when something went wrong.
 
@@ -464,12 +463,10 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 | PowerShell 7.3+ | Yes | Everything | `winget install --id Microsoft.PowerShell --source winget` |
 | Docker Desktop | Local mode | Build, run, volumes on the PC | docker.com |
 | Docker CLI | Yes | All Docker calls (remote via SSH) | Docker Desktop, or `docker.exe` on PATH |
-| Docker Engine | Remote mode | On the workstation | `apt-get install docker-ce ...` |
+| Docker Engine 28.3.3+ | Remote mode | On the workstation | Installed by the administrator |
 | OpenSSH client | Yes | `ssh`, `ssh-keygen`, `ssh-add`, `ssh-agent` | Windows feature "OpenSSH Client" |
-| Posh-SSH | First remote login | Password bootstrap | `Install-Module Posh-SSH -Scope CurrentUser` |
-| plink.exe 0.77+ | Fallback | Password bootstrap without Posh-SSH | PuTTY |
 | Git for Windows | Optional | Local commit/push, footer commit | git-scm.com |
-| `rsync-alpine` | Volume mode | Copying volumes back | Built automatically from `alpine:latest` |
+| `rsync-alpine` | Volume mode, leftover volumes in REMOTE | Copying volumes back | Built automatically from `alpine:latest` |
 | `alpine` | Volume mode | Volume ownership and pre-population | Pulled automatically |
 
 ---
@@ -481,9 +478,9 @@ Git configuration (`docker exec --user rstudio`, `git config --global`, so it la
 | Logging | `IMPACT_LOG_FILE`, `IMPACT_LOG_DISABLE`; extend `Write-Log` for other sinks. |
 | Theme | `Initialize-ThemePalette` (Back, Panel, Accent, AccentAlt, Text, Muted, Danger, Success, Field); all UI uses the `Style-*` helpers. |
 | Docker build | `Invoke-StartImageBuild` in the Start handler (`-NoCache`); Dockerfile names `docker_setup/Dockerfile.IMPACTncdGER` and `Dockerfile.prerequisite.IMPACTncdGER`; `$prereqTag` is read from the `FROM` line of `Dockerfile.IMPACTncdGER` (`Get-DockerfileBaseImage`); `$defaultPrereqTag` (`kalleef/prerequisite.impactncdger:latest`) is used only when that line cannot be read. |
-| `docker run` | The `$dockerArgs` array in the Start handler; keep `Build-DockerRunCommand` (used by tests) in sync. |
-| Remote user / repo base | `RemoteUser` in `New-SessionState`; `RemoteRepoBase` is derived from it in `Select-Location`. Many paths assume `/home/<RemoteUser>`. |
-| Port range | `Get-NextAvailablePort`, `Test-PortValue` (8787-8799) and the label in the manager. |
+| `docker run` | `Build-DockerRunCommand` in the module builds the whole list; the Start handler hands it unchanged to `Invoke-ImpactDockerRun` (guarded by the tests of package 0). |
+| Remote user / repo base | The box "Workstation account" (`Get-ImpactDefaultAccountName` pre-fills it); `RemoteRepoBase` comes from `REPO_BASE` of the site settings. |
+| Port range | LOCAL: `Get-NextAvailablePort`, `Test-PortValue` (8787-8799). REMOTE: `PORT_MIN` to `PORT_MAX` of the site settings (`Select-ImpactWorkstationPort`); PC ports 18787 to 18799 (`Select-ImpactPcPort`). |
 | YAML keys | More `Get-YamlPathValue` calls in the Start handler (single-line `key: value` only). |
 | Container SSH/git setup | `Get-ContainerGitSshCommand`, `Get-ContainerSshSetupCommand`, `$gitCfgCmd` in the Start handler. |
 | GitHub host key fingerprints | `$ghFpArgs` in `Ensure-RemotePreparation` (three SHA256 values from GitHub's documentation). |
@@ -498,13 +495,11 @@ See [KNOWN_BUGS.md](KNOWN_BUGS.md) for open bugs. Design limitations:
 
 | Limitation | Details |
 |---|---|
-| Shared workstation account | Keys and RStudio passwords of all colleagues are readable within `<RemoteUser>` (see Security). |
+| Docker rights between colleagues | Every enrolled account is in the group `docker`, which grants root-level rights: colleagues can enter each other's containers and read each other's key copies (see Security). |
 | One container per repository and user | Name `<repo>_<user>`; two clones with the same folder name cannot run at the same time. |
 | One window per IMPACT instance | The UI is modal; long steps block the window (busy mode). |
-| Shared repository checkout on the workstation | All colleagues use the same folders; only a warning protects against two containers on one folder. |
 | Simple YAML parser | Single-line `key: value` only. |
 | No TLS for RStudio | Plain HTTP. |
 | Docker over SSH only | No TCP/TLS Docker endpoints. |
-| Remote Docker start needs sudo | Typed in the console. |
-| First builds use `--no-cache` | The first main build, the prerequisite build and Rebuild start from scratch; only the retries reuse the cache (maintainer decision, see KNOWN_BUGS). |
+| Local builds use `--no-cache` | In local mode the first main build, the prerequisite build and Rebuild start from scratch; remote builds reuse unchanged layers. |
 | No container log viewer | Use `docker logs <container>`. |
