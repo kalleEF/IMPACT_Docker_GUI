@@ -368,6 +368,21 @@ sys_ssh_answers() {
     [[ "$greeting" == SSH-* ]]
 }
 
+# sys_sshd_log_text
+#   Prints the messages of the SSH server that the tests use: the file that
+#   sys_sshd_start writes when the tests started their own server; otherwise
+#   (a machine with its own SSH service, for example a CI runner) the journal
+#   of that service from the last ten minutes.
+sys_sshd_log_text() {
+    if [[ -f "$SYS_SSHD_LOG" ]]; then
+        cat -- "$SYS_SSHD_LOG"
+        return 0
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl --no-pager -o cat -u ssh -u sshd --since '-10min' 2>/dev/null || true
+    fi
+}
+
 # sys_sshd_start
 #   Makes sure an SSH server runs. When one answers already (a machine with
 #   its own SSH service), it is used. Otherwise the test starts sshd itself,

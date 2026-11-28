@@ -66,8 +66,10 @@ jobs:
     name: 'Workstation commands: shellcheck, unit, system, scenario'
     # The kind of machine; see "Which runner, and why" at the top.
     runs-on: ubuntu-22.04
-    # A safety limit: a job that hangs is stopped after this many minutes.
-    timeout-minutes: 60
+    # A safety limit: a job that hangs is stopped after this many minutes. The
+    # system tests alone take more than an hour on GitHub's runner (several
+    # tests wait on purpose, for example for the GitHub key lookup).
+    timeout-minutes: 150
 
     # "steps" run one after the other on the same machine. Each step either
     # uses a ready-made action ("uses:") or runs shell commands ("run:").

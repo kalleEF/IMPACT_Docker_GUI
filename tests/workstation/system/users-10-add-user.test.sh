@@ -611,8 +611,15 @@ test_a_tunnel_reaches_the_port_range_and_no_other_port() {
     wait 2>/dev/null || true
     assert_eq 'answer of the container port' "$allowed" "answer through the tunnel to port 8787 (inside the range)"
     assert_eq '' "$refused" "a tunnel to port 8999 (outside the range) must be refused"
-    # The SSH server notes the refusal in its own log.
-    assert_file_contains "$SYS_SSHD_LOG" 'to connect to host 127.0.0.1 port 8999, but the request was denied'
+    # The SSH server notes the refusal in its own log (the test server's file, or
+    # the journal of the machine's own SSH service, which can lag a moment).
+    local denied='to connect to host 127.0.0.1 port 8999, but the request was denied' sshd_text=''
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        sshd_text="$(sys_sshd_log_text)"
+        [[ "$sshd_text" == *"$denied"* ]] && break
+        sleep 0.5
+    done
+    assert_contains "$sshd_text" "$denied"
 }
 
 # ----------------------------------------------------------------------------
