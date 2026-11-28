@@ -3517,6 +3517,7 @@ Describe 'LOCAL start arguments: stored reference' -Tag Unit {
         # IMPACT_GID (docker_setup version 2; LOCAL keeps USERID and GROUPID), and
         # '--cpus 32 -m 384g' is added for "High compute".
         $state = New-ReferenceState -Location 'REMOTE@192.0.2.10'
+        $state.RemoteUser = 'alice'
         $expected = @(
             'run', '-d', '--rm',
             '--name', 'IMPACTncd_Germany_alice',
@@ -3537,6 +3538,10 @@ Describe 'LOCAL start arguments: stored reference' -Tag Unit {
             '--label', 'impact.repo_path=/home/shared-account/Repositories/IMPACTncd_Germany',
             '--label', 'impact.output_dir=/mnt/disk_a/shared/Base/outputs',
             '--label', 'impact.synthpop_dir=/mnt/disk_a/shared/Base/inputs/synthpop',
+            '--label', 'impact.account=alice',
+            '--label', 'impact.github_user=alice',
+            '--label', "impact.gui_version=$((Get-BuildInfo).Version)",
+            '--label', 'impact.access=direct',
             '--mount', 'type=bind,source=/home/shared-account/.ssh/id_ed25519_alice,target=/keys/id_ed25519_alice,readonly',
             '--workdir', '/home/rstudio/IMPACTncd_Germany',
             'impactncd_germany'
@@ -4593,5 +4598,59 @@ Describe 'User numbers and the variables of a REMOTE start (version 2.1)' -Tag U
         $args2 = Build-DockerRunCommand -State $local -Port '8787' -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k'
         $args2 | Should -Contain 'USERID=1000'
         ($args2 -join ' ') | Should -Not -Match 'IMPACT_UID='
+    }
+}
+
+Describe 'Labels, the SSH entry and the Docker context of the personal account (C2)' -Tag Unit {
+    It 'Labels a REMOTE container with account, GitHub user, GUI version and access, and adds none in LOCAL' {
+        $remote = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.10'
+        $a = Build-DockerRunCommand -State $remote -Port '8788' -ContainerUid '1003' -ContainerGid '1004' -ImageName 'img' `
+            -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/model-storage/R/outputs' -SynthpopDir '/srv/model-storage/R/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/id_ed25519_alice'
+        $a | Should -Contain 'impact.account=alice'
+        $a | Should -Contain 'impact.github_user=alice'
+        $a | Should -Contain "impact.gui_version=$((Get-BuildInfo).Version)"
+        $a | Should -Contain 'impact.access=direct'
+        $local = New-TestSessionState -UserName 'alice' -Location 'LOCAL'
+        $b = Build-DockerRunCommand -State $local -Port '8787' -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k'
+        ($b -join ' ') | Should -Not -Match 'impact\.(account|github_user|gui_version|access)='
+    }
+
+    It 'Corrects an IMPACT SSH entry that still names another account' {
+        $dir = Join-Path $TestDrive ('ssh-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $key = Join-Path $dir 'id_ed25519_alice'
+        Set-Content -LiteralPath $key -Value 'key'
+        $config = Join-Path $dir 'config'
+        Set-Content -LiteralPath $config -Value @('', '# IMPACT Docker GUI - auto-generated entry for remote workstation', 'Host 192.0.2.10',
+            '    User shared-account', "    IdentityFile `"$($key -replace '\\','/')`"", '    IdentitiesOnly yes')
+        Ensure-SshConfigEntry -RemoteHostIp '192.0.2.10' -RemoteUser 'alice' -IdentityFile $key -ConfigPath $config
+        $text = Get-Content -Raw -LiteralPath $config
+        $text | Should -Match '(?m)^\s+User alice\s*$'
+        $text | Should -Not -Match 'User shared-account'
+    }
+
+    It 'Creates a missing Docker context, keeps a correct one and corrects one that points elsewhere' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $script:ctxCalls = [System.Collections.Generic.List[string]]::new()
+            $script:ctxHost = $null
+            function global:docker { }
+            try {
+                Mock docker {
+                    $script:ctxCalls.Add(($args -join ' '))
+                    $global:LASTEXITCODE = 0
+                    if ($args[0] -eq 'context' -and $args[1] -eq 'ls') { if ($script:ctxHost) { return 'remote-192.0.2.10' } else { return 'default' } }
+                    if ($args[0] -eq 'context' -and $args[1] -eq 'inspect') { return $script:ctxHost }
+                    return ''
+                }
+                Set-ImpactDockerContext -ContextName 'remote-192.0.2.10' -DockerHost 'ssh://alice@192.0.2.10' | Should -BeExactly 'Created'
+                $script:ctxHost = 'ssh://alice@192.0.2.10'
+                Set-ImpactDockerContext -ContextName 'remote-192.0.2.10' -DockerHost 'ssh://alice@192.0.2.10' | Should -BeExactly 'Unchanged'
+                $script:ctxHost = 'ssh://shared-account@192.0.2.10'
+                Set-ImpactDockerContext -ContextName 'remote-192.0.2.10' -DockerHost 'ssh://alice@192.0.2.10' | Should -BeExactly 'Updated'
+                ($script:ctxCalls -join ' | ') | Should -Match 'context update remote-192\.0\.2\.10 --docker host=ssh://alice@192\.0\.2\.10'
+            } finally {
+                Remove-Item -Path Function:\docker -ErrorAction SilentlyContinue
+            }
+        }
     }
 }

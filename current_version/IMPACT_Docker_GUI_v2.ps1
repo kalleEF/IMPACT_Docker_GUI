@@ -405,16 +405,13 @@ fi; true; } && echo KNOWN_HOSTS_OK
     }
 
     Write-Log "Ensuring Docker context $contextName exists (ssh://$remoteHost)" 'Info'
-    $ctxExists = (& docker context ls --format '{{.Name}}' 2>$null) -contains $contextName
-    if (-not $ctxExists) {
-        # A failing native command such as docker does NOT throw in PowerShell, so a
-        # try/catch never noticed a failure here. Check the exit code instead.
-        & docker context create $contextName --docker "host=ssh://$remoteHost" 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Log "Docker context $contextName created." 'Debug'
-        } else {
-            Write-Log "Failed to create docker context, will attempt direct DOCKER_HOST fallback." 'Warn'
-        }
+    # Created when missing, corrected when it still points to another account (for example
+    # the shared account of version 2.0), see Set-ImpactDockerContext.
+    $ctxResult = Set-ImpactDockerContext -ContextName $contextName -DockerHost "ssh://$remoteHost"
+    if ($ctxResult -eq 'Failed') {
+        Write-Log "Failed to create or correct the docker context, will attempt direct DOCKER_HOST fallback." 'Warn'
+    } else {
+        Write-Log "Docker context ${contextName}: $ctxResult." 'Debug'
     }
 
     # We deliberately do NOT run 'docker context use' here. That command changes the
@@ -1131,21 +1128,8 @@ function Get-ContainerStatus {
 
     # If running, attempt to recover connection details
     if ($isRunning) {
-        $metaUseVolumes = $null
-        if ($State.ContainerLocation -like 'REMOTE@*') {
-            $meta = Read-RemoteContainerMetadata -State $State
-            if ($meta) {
-                # Check each property before reading it: StrictMode throws on missing
-                # properties, and newer metadata files no longer contain the password (F40).
-                # The password is deliberately NOT read from this file any more: files
-                # written by older versions still hold it in plain text in a folder every
-                # colleague on the shared account can read. The container itself is the
-                # source for it (Get-ContainerRuntimeInfo below reads it from 'docker
-                # inspect'), so this file is never needed as a password source.
-                if ($meta.PSObject.Properties['port'] -and $meta.port) { $State.Metadata.Recovered.Port = $meta.port }
-                if ($meta.PSObject.Properties['useVolumes'] -and $null -ne $meta.useVolumes) { $metaUseVolumes = [bool]$meta.useVolumes }
-            }
-        }
+        # The details come from the container itself: its labels, mounts and settings
+        # ('docker inspect'). Version 2.1 keeps no session files on the workstation.
         # Always inspect the container itself: it is the most reliable source and, through
         # its labels and mounts, the only one that also works for LOCAL containers (F04).
         $runtime = Get-ContainerRuntimeInfo -State $State
@@ -1153,8 +1137,6 @@ function Get-ContainerStatus {
         if ($runtime.Port) { $State.Metadata.Recovered.Port = $runtime.Port }
         if ($null -ne $runtime.UseVolumes) {
             $State.Metadata.Recovered.UseVolumes = [bool]$runtime.UseVolumes
-        } elseif ($null -ne $metaUseVolumes) {
-            $State.Metadata.Recovered.UseVolumes = $metaUseVolumes
         }
         # Where results must be copied back to at Stop, and which volumes hold them.
         $State.Metadata.Recovered.OutputDir = $runtime.OutputDir
@@ -2405,12 +2387,6 @@ function Show-ContainerManager {
             [System.Windows.Forms.MessageBox]::Show("The container is running, but part of its setup failed:`n`n$($setupProblems -join "`n")`n`nDetails are in the console window and the log file. Stopping and starting the container again often fixes this.",'Container setup incomplete','OK','Warning') | Out-Null
         }
 
-        if ($State.ContainerLocation -like 'REMOTE@*') {
-            $portStore = if ($portOverride) { $portOverride } else { '8787' }
-            # No password in the metadata any more (F40): every colleague can read /tmp.
-            Write-RemoteContainerMetadata -State $State -Port $portStore -UseVolumes $useVolumes
-        }
-
         } finally {
             # End of busy mode for the start steps (see 'Starting the container' above). The
             # Start/Stop buttons are switched below, AFTER this, because Set-ManagerBusy
@@ -2585,8 +2561,6 @@ function Show-ContainerManager {
 
         $State.Metadata.ContainerRunning = $false
         $State.Metadata.ActiveUseVolumes = $false
-
-        if ($State.ContainerLocation -like 'REMOTE@*') { Remove-RemoteContainerMetadata -State $State }
 
         # F32: the recovered details belonged to the container that is now gone.
         $State.Metadata.Recovered = @{ Password = $null; Port = $null; UseVolumes = $false; OutputDir = $null; SynthpopDir = $null; VolumeOutput = $null; VolumeSynthpop = $null }

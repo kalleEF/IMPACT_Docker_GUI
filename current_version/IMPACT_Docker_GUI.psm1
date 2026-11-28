@@ -592,129 +592,6 @@ function ConvertTo-RemoteRepoList {
         Sort-Object -Unique
 }
 
-<#
-.SYNOPSIS Shell snippet that blanks the password in metadata files written by OLDER
-          versions (B3-R6).
-.DESCRIPTION Older versions stored the RStudio password in plain text in
-             /tmp/impactncd/<container>.json. Everybody on the workstation shares one Unix
-             account, so every colleague could read those files. This snippet finds every
-             metadata file whose "password" entry is not empty and replaces only that value
-             with "" (the "password" key and all other entries stay).
-             The files are deliberately NOT deleted: a colleague who still runs an OLDER
-             version may have a container running right now, and that version can only learn
-             the port and the volume mode ("useVolumes") from this file (its containers have
-             no impact.* labels). Without the file, its Stop would skip copying the results
-             out of the Docker volumes, and its next Start would delete those volumes. With
-             an empty password the older version simply reads the password from the running
-             container instead (docker inspect), and the current version ignores an empty
-             password anyway. The key is kept (not removed) because the older version reads
-             '$meta.password' under StrictMode, which would throw if the key were missing.
-             The sed pattern ("([^"\\]|\\.)*") also understands JSON escapes such as \" or
-             \\ inside the password. A file that has been blanked no longer matches the
-             grep, so the snippet does nothing the next time.
-             It never fails (the final 'true'), so it can be appended to another command
-             with '&&'. -Z / -0 keep file names with spaces intact.
-#>
-function Get-RemoteMetadataCleanupCommand {
-    return '{ grep -lZE ''"password"[[:space:]]*:[[:space:]]*"[^"]'' /tmp/impactncd/*.json 2>/dev/null | xargs -0 -r sed -i -E ''s/("password"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1""/''; true; }'
-}
-
-function Write-RemoteContainerMetadata {
-    # The RStudio password is deliberately NOT stored here (F40). Everybody on the
-    # workstation uses the same Unix account, so a file in /tmp is readable by all
-    # colleagues. When the GUI is reopened, the password is read back from the
-    # running container itself (Get-ContainerRuntimeInfo), so it is not needed here.
-    # The file still gets a "password" key, but its value is always empty (''). This
-    # stores no secret. The key is there only for OLDER IMPACT versions: they read
-    # '$meta.password' under StrictMode, which throws when the key is missing, so an
-    # older version that reconnected to a container started by this version used to
-    # stop with a fatal error. With an empty value it reads the password from the
-    # container instead. This version never reads the password from this file.
-    param(
-        [pscustomobject]$State,
-        [string]$Port,
-        [bool]$UseVolumes
-    )
-    if ($State.ContainerLocation -notlike 'REMOTE@*') { return }
-    $remoteHost = Get-RemoteHostString -State $State
-    $keyPath = $State.Paths.SshPrivate
-    $metaPath = "/tmp/impactncd/$($State.ContainerName).json"
-    Write-Log "Writing remote container metadata to $metaPath on $remoteHost" 'Info'
-    $payload = [ordered]@{
-        container = $State.ContainerName
-        repo      = $State.SelectedRepo
-        user      = $State.UserName
-        port      = $Port
-        useVolumes= $UseVolumes
-        timestamp = (Get-Date).ToString('s')
-        # Always empty, see the comment at the top of this function. The clean-up below
-        # only changes non-empty passwords, so it leaves this value alone.
-        password  = ''
-    } | ConvertTo-Json -Compress
-    Write-Log ("Metadata payload: container={0} repo={1} port={2} useVolumes={3}" -f $State.ContainerName, $State.SelectedRepo, $Port, $UseVolumes) 'Debug'
-    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
-    # The path is quoted with ConvertTo-PosixShellLiteral so a quote in the name can never
-    # break (or change) the command the workstation's shell runs.
-    $metaPathQ = ConvertTo-PosixShellLiteral -Value $metaPath
-    try {
-        # 'umask' now comes before 'mkdir' so the folder is also created private (it used to be
-        # created with default permissions first).
-        # The part after the write is a clean-up (B3-R6): files written by OLDER versions
-        # still contain the RStudio password in plain text, readable by every colleague on
-        # the shared account. In every such file only the password value is blanked; the
-        # file itself is kept, because a colleague still on an older version needs its port
-        # and volume mode (see Get-RemoteMetadataCleanupCommand). The '{ ...; true; }'
-        # makes sure the clean-up can never make the whole command fail.
-        $cleanup = Get-RemoteMetadataCleanupCommand
-        & ssh -n -i $keyPath -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes $remoteHost "umask 077 && mkdir -p /tmp/impactncd && echo $b64 | base64 -d > $metaPathQ && $cleanup" 2>$null
-        # Only claim success when ssh really succeeded (it used to log 'saved' even on failure).
-        if ($LASTEXITCODE -eq 0) {
-            Write-Log 'Remote metadata saved.' 'Info'
-        } else {
-            Write-Log "Remote metadata could not be saved (ssh exit $LASTEXITCODE). Not critical: the container itself stores the same details." 'Warn'
-        }
-    } catch {
-        Write-Log "Remote metadata SSH write failed: $($_.Exception.Message)" 'Warn'
-    }
-}
-
-function Remove-RemoteContainerMetadata {
-    param([pscustomobject]$State)
-    if ($State.ContainerLocation -notlike 'REMOTE@*') { return }
-    $remoteHost = Get-RemoteHostString -State $State
-    $keyPath = $State.Paths.SshPrivate
-    $metaPath = "/tmp/impactncd/$($State.ContainerName).json"
-    Write-Log "Removing remote metadata at $metaPath on $remoteHost" 'Info'
-    # Quoted safely for the remote shell; also blanks the password in old files of other
-    # containers that still hold one, without deleting those files (see
-    # Get-RemoteMetadataCleanupCommand, B3-R6).
-    $metaPathQ = ConvertTo-PosixShellLiteral -Value $metaPath
-    $cleanup = Get-RemoteMetadataCleanupCommand
-    try { & ssh -n -i $keyPath -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes $remoteHost "rm -f $metaPathQ; $cleanup" 2>$null } catch {
-        Write-Log "Remote metadata removal failed: $($_.Exception.Message)" 'Warn'
-    }
-}
-
-function Read-RemoteContainerMetadata {
-    param([pscustomobject]$State)
-    if ($State.ContainerLocation -notlike 'REMOTE@*') { return $null }
-    $remoteHost = Get-RemoteHostString -State $State
-    $keyPath = $State.Paths.SshPrivate
-    $metaPath = "/tmp/impactncd/$($State.ContainerName).json"
-    Write-Log "Attempting to read remote metadata from $metaPath on $remoteHost" 'Info'
-    try {
-        $json = & ssh -n -i $keyPath -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes $remoteHost "cat $(ConvertTo-PosixShellLiteral -Value $metaPath) 2>/dev/null" 2>$null
-        if ($json) {
-            Write-Log 'Remote metadata read successfully.' 'Info'
-            return $json | ConvertFrom-Json -ErrorAction Stop
-        }
-        Write-Log 'Remote metadata not found or empty.' 'Debug'
-    } catch {
-        Write-Log "Failed to read remote metadata: $($_.Exception.Message)" 'Debug'
-    }
-    return $null
-}
-
 # -----------------------------------------------------------------------------
 # Docker credentials and remote-login helpers
 # -----------------------------------------------------------------------------
@@ -2853,6 +2730,7 @@ function Ensure-SshConfigEntry {
             $configLines = $existingConfig -split "`n"
             $inBlock = $false
             $existingIdentityRaw = $null
+            $existingUser = $null
             # F67: remember whether IMPACT wrote this block (its marker comment is the last
             # non-empty line above the Host line) or whether the user or an admin wrote it.
             $blockIsOurs = $false
@@ -2869,12 +2747,21 @@ function Ensure-SshConfigEntry {
                     if ($cl -match '^\s*(Host|Match|Include)(\s|=)') { break }
                     # 'IdentityFile=value' is also valid ssh_config syntax.
                     if ($cl -match '^\s*IdentityFile(?:\s*=\s*|\s+)(.+)$') { $existingIdentityRaw = $Matches[1].Trim() }
+                    if ($cl -match '^\s*User(?:\s*=\s*|\s+)(\S+)\s*$') { $existingUser = $Matches[1] }
                 } elseif (-not [string]::IsNullOrWhiteSpace($cl)) {
                     $lastLineBeforeBlock = $cl
                 }
             }
             $needsUpdate = $false
-            if ($existingIdentityRaw) {
+            # Version 2.1: the entry must name the person's own account. A block that still
+            # names another account (the shared account of version 2.0) is corrected.
+            if ($existingUser -and -not [string]::Equals($existingUser, $RemoteUser, [System.StringComparison]::Ordinal)) {
+                Write-Log "SSH config for $RemoteHostIp names the account '$existingUser' instead of '$RemoteUser' - updating." 'Info'
+                $needsUpdate = $true
+            }
+            if ($needsUpdate) {
+                # The reason is logged above; the key checks below are not needed.
+            } elseif ($existingIdentityRaw) {
                 # F06 / B4-R1: IMPACT now writes the path in double quotes (see below), so
                 # remove one pair of quotes before using the value. Without this, a quoted
                 # path would never be found on disk and the entry would be rewritten on
@@ -4357,6 +4244,37 @@ function Get-ImpactWorkstationPrefill {
     return @{ Address = $null; Account = $null; Source = $null }
 }
 
+function Set-ImpactDockerContext {
+    <#
+    .SYNOPSIS
+        Makes sure the Docker context for the workstation exists and points to the right
+        account: creates it when it is missing, and corrects it when it points to another
+        host, for example the shared account of version 2.0 (spec 7.6).
+    .DESCRIPTION
+        Returns 'Created', 'Updated', 'Unchanged' or 'Failed'. A failing docker command
+        does not throw in PowerShell, so the exit codes are checked.
+    .PARAMETER ContextName
+        The name of the context, for example remote-192.0.2.10.
+    .PARAMETER DockerHost
+        The address Docker uses, for example ssh://alice@192.0.2.10.
+    #>
+    param([string]$ContextName, [string]$DockerHost)
+    $names = @(& docker context ls --format '{{.Name}}' 2>$null)
+    if ($names -contains $ContextName) {
+        $current = "$(& docker context inspect $ContextName --format '{{.Endpoints.docker.Host}}' 2>$null)".Trim()
+        if ($LASTEXITCODE -eq 0 -and [string]::Equals($current, $DockerHost, [System.StringComparison]::Ordinal)) { return 'Unchanged' }
+        & docker context update $ContextName --docker "host=$DockerHost" 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log "Docker context $ContextName pointed to '$current'; it now points to $DockerHost." 'Info'
+            return 'Updated'
+        }
+        return 'Failed'
+    }
+    & docker context create $ContextName --docker "host=$DockerHost" 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { return 'Created' }
+    return 'Failed'
+}
+
 function Get-ImpactDefaultAccountName {
     <#
     .SYNOPSIS
@@ -4823,6 +4741,18 @@ function Build-DockerRunCommand {
     # F84: -RepoPath also records WHICH repository folder is mounted, so a reopened GUI
     # can notice when the user selected a different clone with the same folder name.
     $dockerArgs += @(Get-ImpactContainerLabelArgs -UseVolumes $UseVolumes -OutputDir $OutputDir -SynthpopDir $SynthpopDir -VolumeOutput $volOut -VolumeSynthpop $volSyn -RepoPath $ProjectRoot)
+    # REMOTE: the labels of spec 6.5 that say whose container this is. The workstation
+    # commands and the GUI find containers by them. impact.setup_version comes from the
+    # image (docker_setup/Dockerfile.IMPACTncdGER). impact.access says how the port is
+    # published: 'direct' (on every network interface, as in version 2.0) until the
+    # tunnel package publishes on 127.0.0.1 only and sets 'tunnel'. LOCAL keeps its
+    # labels unchanged (LOCAL guarantee, spec 7.7).
+    if ($State.ContainerLocation -ne 'LOCAL') {
+        $dockerArgs += @('--label', "impact.account=$($State.RemoteUser)",
+                         '--label', "impact.github_user=$($State.UserName)",
+                         '--label', "impact.gui_version=$((Get-BuildInfo).Version)",
+                         '--label', 'impact.access=direct')
+    }
 
     # Only the private key is mounted from the host. The github.com host key is
     # written inside the container by Get-ContainerSshSetupCommand, so the
@@ -5274,9 +5204,6 @@ Export-ModuleMember -Function @(
     'Test-RemoteSSHKeyFiles'
     'Get-SshFailureKind'
     'ConvertTo-RemoteRepoList'
-    'Write-RemoteContainerMetadata'
-    'Remove-RemoteContainerMetadata'
-    'Read-RemoteContainerMetadata'
     'Get-ContainerRuntimeInfo'
     # Port helpers
     'Get-NextAvailablePort'
@@ -5317,6 +5244,7 @@ Export-ModuleMember -Function @(
     # Location
     'Select-Location'
     'Get-ImpactDefaultAccountName'
+    'Set-ImpactDockerContext'
     'Get-ImpactRemoteSiteInfo'
     'Show-ImpactKeyNotEnrolledDialog'
     'Get-ImpactAdminContactText'
