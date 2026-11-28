@@ -50,22 +50,22 @@ RUN groupadd -g 999 docker 2>/dev/null || true && \
     chown -R testuser:testuser /home/testuser/.ssh
 
 # ── Fake repository structure (mirrors real workstation layout) ──────────────
-RUN mkdir -p /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/docker_setup && \
-    mkdir -p /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs && \
+RUN mkdir -p /home/testuser/Repositories/IMPACTncd_Germany/docker_setup && \
+    mkdir -p /home/testuser/Repositories/IMPACTncd_Germany/inputs && \
     # Production-like storage mount paths
     mkdir -p /srv/model-storage/Base/outputs && \
     mkdir -p /srv/model-storage/Base/inputs/synthpop && \
     # sim_design.yaml with absolute POSIX paths
     echo "output_dir: /srv/model-storage/Base/outputs" \
-        > /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
+        > /home/testuser/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
     echo "synthpop_dir: /srv/model-storage/Base/inputs/synthpop" \
-        >> /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
-    chown -R testuser:testuser /home/testuser/Schreibtisch && \
+        >> /home/testuser/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
+    chown -R testuser:testuser /home/testuser/Repositories && \
     chown -R testuser:testuser /srv/model-storage
 
 # ── Initialize fake git repo ────────────────────────────────────────────────
 RUN git config --global --add safe.directory '*' && \
-    cd /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany && \
+    cd /home/testuser/Repositories/IMPACTncd_Germany && \
     git init && \
     git config user.email "test@test.com" && \
     git config user.name "Test User" && \

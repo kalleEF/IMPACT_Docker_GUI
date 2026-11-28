@@ -1,6 +1,6 @@
 @{
     RootModule        = 'IMPACT_Docker_GUI.psm1'
-    ModuleVersion     = '2.0.0'
+    ModuleVersion     = '2.1.0'
     # A real, unique module ID (the previous value was a made-up placeholder).
     GUID              = '631d6966-f3fa-491c-88cb-238a2b2d0777'
     Author            = 'IMPACT NCD Germany'
@@ -62,6 +62,11 @@
         'Ensure-SshConfigEntry'
         'Ensure-GitKeySetup'
         'Select-Location'
+        'Get-ImpactDefaultAccountName'
+        'Get-ImpactRemoteSiteInfo'
+        'Show-ImpactKeyNotEnrolledDialog'
+        'Get-ImpactAdminContactText'
+        'Expand-ImpactRepoBase'
         'ConvertTo-DockerSafeRepoName'
         'Build-DockerRunCommand'
         'Get-ImpactVolumeNames'

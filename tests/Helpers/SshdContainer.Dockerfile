@@ -27,21 +27,21 @@ RUN useradd -m -s /bin/bash testuser && \
     chown -R testuser:testuser /home/testuser/.ssh
 
 # Create a fake repository structure for remote tests
-RUN mkdir -p /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/docker_setup && \
-    mkdir -p /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs && \
+RUN mkdir -p /home/testuser/Repositories/IMPACTncd_Germany/docker_setup && \
+    mkdir -p /home/testuser/Repositories/IMPACTncd_Germany/inputs && \
     # Create the actual storage mount paths used in production sim_design.yaml
     mkdir -p /srv/model-storage/Base/outputs && \
     mkdir -p /srv/model-storage/Base/inputs/synthpop && \
     # sim_design.yaml uses absolute paths pointing to the /mnt storage mount
-    echo "output_dir: /srv/model-storage/Base/outputs" > /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
-    echo "synthpop_dir: /srv/model-storage/Base/inputs/synthpop" >> /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
-    chown -R testuser:testuser /home/testuser/Schreibtisch && \
+    echo "output_dir: /srv/model-storage/Base/outputs" > /home/testuser/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
+    echo "synthpop_dir: /srv/model-storage/Base/inputs/synthpop" >> /home/testuser/Repositories/IMPACTncd_Germany/inputs/sim_design.yaml && \
+    chown -R testuser:testuser /home/testuser/Repositories && \
     chown -R testuser:testuser /srv/model-storage
 
 # Initialize the fake repo as a git repository so git commands work
 # safe.directory needed because the dir is owned by testuser but we run as root
 RUN git config --global --add safe.directory '*' && \
-    cd /home/testuser/Schreibtisch/Repositories/IMPACTncd_Germany && \
+    cd /home/testuser/Repositories/IMPACTncd_Germany && \
     git init && \
     git config user.email "test@test.com" && \
     git config user.name "Test User" && \

@@ -53,8 +53,10 @@ function Ensure-RemotePreparation {
     $remoteUser = $State.RemoteUser
     $remoteHost = $State.RemoteHost
     $remoteIp   = $State.RemoteHostIp
-    $remoteRepoBase = if ($State.RemoteRepoBase) { $State.RemoteRepoBase } else { (Get-RemoteAccountPaths -RemoteUser $remoteUser).RepoBase }
-    $State.RemoteRepoBase = $remoteRepoBase
+    if (-not $remoteUser) {
+        Write-Log 'No workstation account is set; cannot continue remote preparation.' 'Error'
+        return $false
+    }
 
     $sshArgs = @(
         '-n',
@@ -73,7 +75,7 @@ function Ensure-RemotePreparation {
     # SSH (and Docker over SSH) will fail because IdentitiesOnly=yes prevents fallback.
     Ensure-SshConfigEntry -RemoteHostIp $remoteIp -RemoteUser $remoteUser -IdentityFile $sshKeyPath
 
-    # Quick probe to see if key auth already works to avoid prompting for password unnecessarily
+    # Key login check: the account must accept the key of this PC.
     $keyAuthorized = $false
     $probeOut = $null   # set before the try, so StrictMode is happy even if ssh cannot start at all
     try {
@@ -82,13 +84,9 @@ function Ensure-RemotePreparation {
         Write-Log "Key auth probe output: $probeOut (exit=$LASTEXITCODE)" 'Debug'
     } catch { $keyAuthorized = $false; $probeOut = $_.Exception.Message }
 
-    # If the key login failed, find out WHY before asking for a password.
-    # A password only helps when the workstation answered and refused the key
-    # (or when the reason is unclear). If the workstation cannot be reached at
-    # all (VPN off, wrong IP, machine off), or it presents a different host key
-    # than last time, a password cannot help: we stop with a clear message
-    # instead of a misleading password prompt. Not sending the password to a
-    # host whose identity changed also protects the shared workstation password.
+    # If the key login failed, find out WHY. When the workstation cannot be reached at all
+    # (VPN off, wrong address, machine off), or it presents a different host key than last
+    # time, IMPACT says so. Otherwise the workstation answered and refused the key (below).
     if (-not $keyAuthorized) {
         $probeFailure = Get-SshFailureKind -Output $probeOut
         Write-Log "Key auth probe failed; reason category: $probeFailure" 'Debug'
@@ -99,397 +97,52 @@ function Ensure-RemotePreparation {
             return $false
         }
         if ($probeFailure -eq 'HostKeyChanged') {
-            $msg = "The workstation at $remoteIp identified itself with a different SSH host key than the one this PC remembers.`n`nThis is expected after the workstation was reinstalled, but it can also mean that the connection is being intercepted. For your safety IMPACT will not send your password.`n`nAsk the workstation admin whether the workstation was reinstalled. If it was, run this command in PowerShell and then start IMPACT again:`n  ssh-keygen -R $remoteIp`n`nIf IMPACT asked you for the workstation password before (it then used the Posh-SSH module), also run this command in PowerShell 7 (pwsh):`n  Remove-SSHTrustedHost -HostName $remoteIp`n(older Posh-SSH versions: Remove-SSHTrustedHost -SSHHost $remoteIp)"
-            # 'PowerShell 7 (pwsh)': IMPACT installs Posh-SSH from PowerShell 7 into its own
-            # module folder. The older Windows PowerShell 5.1, which opens when people type
-            # "PowerShell" in the Start menu, does not look in that folder, so there
-            # Remove-SSHTrustedHost is "not recognized". ssh-keygen works in either one.
-            # The second form is for Posh-SSH 2.x, which names the parameter -SSHHost
-            # (-HostName exists only from 3.x on); the Posh-SSH message further down lists
-            # both forms the same way.
-            Write-Log "Host key of $remoteIp has changed; stopping before any password is sent: $probeOut" 'Error'
+            $msg = "The workstation at $remoteIp identified itself with a different SSH host key than the one this PC remembers.`n`nThis is expected after the workstation was reinstalled, but it can also mean that the connection is being intercepted, so IMPACT stops here.`n`nAsk the workstation administrator whether the workstation was reinstalled. If it was, run this command in PowerShell and then start IMPACT again:`n  ssh-keygen -R $remoteIp"
+            Write-Log "Host key of $remoteIp has changed; stopping: $probeOut" 'Error'
             [System.Windows.Forms.MessageBox]::Show($msg, 'Workstation identity changed', 'OK', 'Warning') | Out-Null
             return $false
         }
     }
 
-    # 4.1.1: Ensure authorized_keys contains our public key and permissions are set
-    Write-Log 'Authorizing SSH key on remote host...' 'Info'
-        $publicKeyContent = (Get-Content $State.Paths.SshPublic -Raw).Trim()
-
-        # Build the remote bootstrap script using format placeholders to avoid PowerShell $(...) expansion
-        $remoteScript = @'
-set -eu
-umask 077
-ACTUAL_USER="$(whoami)"
-HOME_DIR="$(eval echo ~{0})"
-USER_SSH_DIR="$HOME_DIR/.ssh"
-AUTH_KEYS="$USER_SSH_DIR/authorized_keys"
-KEY_TARGET_PUB="$USER_SSH_DIR/id_ed25519_{1}.pub"
-
-# go-w (not 755): sshd only needs the home folder to be not writable by others.
-# 755 would make a private home folder readable by every account on the machine.
-mkdir -p "$HOME_DIR" && chmod go-w "$HOME_DIR"
-mkdir -p "$USER_SSH_DIR" && chmod 700 "$USER_SSH_DIR"
-touch "$AUTH_KEYS" && chmod 600 "$AUTH_KEYS"
-
-echo "{2}" > "$KEY_TARGET_PUB"
-# "user:" (empty group) means the user's own login group, and "|| true" keeps a failed
-# chown from stopping the script under 'set -e'. The script runs as this user, so the
-# files already belong to it; "user:user" aborted when the group has another name.
-chown "$ACTUAL_USER": "$KEY_TARGET_PUB" 2>/dev/null || true
-chmod 644 "$KEY_TARGET_PUB"
-
-# Clean up stale pub files left by previous bug (extra underscore before .pub)
-STALE_PUB="$USER_SSH_DIR/id_ed25519_{1}_.pub"
-[ -f "$STALE_PUB" ] && rm -f "$STALE_PUB"
-
-# Remove any previous keys for this IMPACT user (comment marker: IMPACT_{1}).
-# The match is anchored to the END of the line (the key comment is the last
-# word), so IMPACT_jan does not also delete IMPACT_jane or IMPACT_jan-m of
-# other colleagues. The optional _ also removes markers from an old bug.
-sed -i -E '/[[:space:]]IMPACT_{1}_?[[:space:]]*$/d' "$AUTH_KEYS" 2>/dev/null || true
-
-if ! grep -qxF "{2}" "$AUTH_KEYS"; then
-    echo "{2}" >> "$AUTH_KEYS"
-fi
-chown "$ACTUAL_USER": "$AUTH_KEYS" 2>/dev/null || true
-echo 'SSH_KEY_COPIED'
-'@ -f $remoteUser, $State.UserName, $publicKeyContent
-
-    # (A second "install the key using the key" attempt used to run here. It was
-    # removed: it logged in with the same key that had just been refused, so it
-    # could never succeed, and it added up to 10 more seconds of waiting.
-    # $remoteScript above is still used by the plink fallback further down.)
-
+    # The workstation answered and refused the key. Version 2.1 never sends a password to
+    # the workstation (the password login with key installation of version 2.0 is gone):
+    # the administrator enrols each person's public key on the workstation. So IMPACT
+    # explains this, shows the public key to send, and stops.
     if (-not $keyAuthorized) {
-        Write-Log 'Key-based auth failed; prompting for password bootstrap (one-time).' 'Warn'
-
-        $pwForm = New-Object System.Windows.Forms.Form -Property @{ Text='Enter remote password'; Size=New-Object System.Drawing.Size(380,190); FormBorderStyle='FixedDialog'; MaximizeBox=$false }
-        Set-FormCenterOnCurrentScreen -Form $pwForm
-        Apply-ThemeToForm -Form $pwForm
-        $lbl = New-Object System.Windows.Forms.Label -Property @{ Text="Password for $($remoteUser)@$($remoteIp):"; Location=New-Object System.Drawing.Point(18,22); Size=New-Object System.Drawing.Size(330,24) }
-        Style-Label -Label $lbl
-        $pwForm.Controls.Add($lbl)
-        $txt = New-Object System.Windows.Forms.TextBox -Property @{ Location=New-Object System.Drawing.Point(18,52); Size=New-Object System.Drawing.Size(330,26); UseSystemPasswordChar=$true }
-        Style-TextBox -TextBox $txt
-        $pwForm.Controls.Add($txt)
-        $btnOk = New-Object System.Windows.Forms.Button -Property @{ Text='OK'; Location=New-Object System.Drawing.Point(178,100); Size=New-Object System.Drawing.Size(80,32) }
-        $btnCancel = New-Object System.Windows.Forms.Button -Property @{ Text='Cancel'; Location=New-Object System.Drawing.Point(268,100); Size=New-Object System.Drawing.Size(80,32); DialogResult=[System.Windows.Forms.DialogResult]::Cancel }
-        Style-Button -Button $btnOk -Variant 'primary'
-        Style-Button -Button $btnCancel -Variant 'secondary'
-        $btnOk.Add_Click({ if (-not $txt.Text) { return } $pwForm.DialogResult=[System.Windows.Forms.DialogResult]::OK; $pwForm.Close() })
-        $pwForm.AcceptButton=$btnOk; $pwForm.CancelButton=$btnCancel; $pwForm.Controls.Add($btnOk); $pwForm.Controls.Add($btnCancel)
-        $pwForm.Add_Shown({ $txt.Focus() })
-        $pwResult = $pwForm.ShowDialog()
-        if ($pwResult -ne [System.Windows.Forms.DialogResult]::OK) {
-            Write-Log 'Password bootstrap cancelled.' 'Error'
-            return $false
-        }
-        $plainPw = $txt.Text
-
-        # Try Posh-SSH first (mirrors the legacy flow: create temp file remotely, then run install script)
-        $poshSshUsed = $false
-        $poshSshErrorText = $null   # why Posh-SSH failed, so we can show the real reason to the user
-        # Set from the exception TYPE in the catch below (not from the message text): an
-        # error line of the setup script such as "touch: ... Permission denied" must not
-        # be mistaken for a wrong password.
-        $poshSshAuthFailed = $false
-        $poshSshHostKeyRejected = $false
-        # Set when the workstation does not accept password logins at all (see the catch).
-        $poshSshPasswordLoginOff = $false
-        $sshSession = $null
-        $remoteTemp = "/tmp/ssh_key_temp_$($State.UserName)_$(Get-Date -Format 'HHmmss').pub"
-        try {
-            $poshSsh = Get-Module -ListAvailable -Name 'Posh-SSH' | Select-Object -First 1
-            if (-not $poshSsh) {
-                Write-Log 'Posh-SSH not found; prompting user to install (CurrentUser scope).' 'Info'
-                try {
-                    $installChoice = [System.Windows.Forms.MessageBox]::Show(
-                        'The Posh-SSH module is required to copy your key using password auth. Install it now (CurrentUser scope)?',
-                        'Install Posh-SSH?',
-                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                        [System.Windows.Forms.MessageBoxIcon]::Question
-                    )
-                    if ($installChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
-                        try {
-                            Install-Module -Name Posh-SSH -Scope CurrentUser -Force -AllowClobber -Confirm:$false -ErrorAction Stop | Out-Null
-                            Write-Log 'Posh-SSH installed successfully (CurrentUser).' 'Info'
-                        } catch {
-                            Write-Log "Posh-SSH install failed: $($_.Exception.Message)" 'Error'
-                        }
-                    } else {
-                        Write-Log 'User declined Posh-SSH installation.' 'Warn'
-                    }
-                } catch {
-                    Write-Log "Posh-SSH install prompt failed: $($_.Exception.Message)" 'Warn'
-                }
-                $poshSsh = Get-Module -ListAvailable -Name 'Posh-SSH' | Select-Object -First 1
-            }
-
-            if ($poshSsh) {
-                Import-Module Posh-SSH -ErrorAction Stop
-                $poshSshUsed = $true
-
-                $tempKeyFile = New-TemporaryFile
-                Set-Content -Path $tempKeyFile -Value $publicKeyContent -NoNewline -Encoding ASCII
-                $size = (Get-Item $tempKeyFile).Length
-                Write-Log "Temp key file created ($size bytes) at $tempKeyFile" 'Debug'
-
-                $secPw = ConvertTo-SecureString $plainPw -AsPlainText -Force
-                $cred = New-Object System.Management.Automation.PSCredential ($remoteUser, $secPw)
-                # Note: if the workstation's host key had changed, the OpenSSH probe at the top
-                # of this function has already stopped, so the password is not sent in that case.
-                $sshSession = New-SSHSession -ComputerName $remoteIp -Credential $cred -AcceptKey -ConnectionTimeout 15 -ErrorAction Stop
-
-                $keyEscaped = (Get-Content $tempKeyFile -Raw) -replace "'", "'\''"
-                $createFileCmd = "echo '$keyEscaped' > $remoteTemp && chmod 600 $remoteTemp && echo FILE_CREATED"
-                $createResult = Invoke-SSHCommand -SessionId $sshSession.SessionId -Command $createFileCmd -TimeOut 30 -ErrorAction Stop
-                Write-Log "Posh-SSH create temp exit=$($createResult.ExitStatus); output=$($createResult.Output)" 'Debug'
-                if ($createResult.Output -notmatch 'FILE_CREATED') { throw "Remote temp file creation failed: $($createResult.Output)" }
-
-                                $remoteInstallScript = @'
-set -eu
-# Send error messages to normal output: Invoke-SSHCommand returns them separately, and we
-# only show .Output to the user. Without this line a failed step showed an empty reason.
-exec 2>&1
-umask 077
-ACTUAL_USER="$(whoami)"
-HOME_DIR="$(eval echo ~${ACTUAL_USER})"
-USER_SSH_DIR="$HOME_DIR/.ssh"
-AUTH_KEYS="$USER_SSH_DIR/authorized_keys"
-KEY_TARGET_PUB="$USER_SSH_DIR/id_ed25519_%%USERNAME%%.pub"
-REMOTE_TEMP="%%REMOTE_TEMP%%"
-
-# go-w (not 755): sshd only needs the home folder to be not writable by others.
-mkdir -p "$HOME_DIR" && chmod go-w "$HOME_DIR"
-mkdir -p "$USER_SSH_DIR" && chmod 700 "$USER_SSH_DIR"
-touch "$AUTH_KEYS" && chmod 600 "$AUTH_KEYS"
-
-if [ ! -f "$REMOTE_TEMP" ]; then
-    echo "Temp file missing: $REMOTE_TEMP"
-    exit 1
-fi
-
-cp "$REMOTE_TEMP" "$KEY_TARGET_PUB"
-# "user:" = the user's own login group; "|| true" so a failed chown cannot abort the
-# script under 'set -e' ("user:user" failed when the group has another name).
-chown "$ACTUAL_USER": "$KEY_TARGET_PUB" 2>/dev/null || true
-chmod 644 "$KEY_TARGET_PUB"
-
-NEW_KEY=$(cat "$KEY_TARGET_PUB")
-
-# Remove any previous keys for this IMPACT user (comment marker: IMPACT_%%USERNAME%%).
-# Anchored to the end of the line so other colleagues whose names merely start
-# the same way (IMPACT_jan vs IMPACT_jane) keep their keys.
-sed -i -E '/[[:space:]]IMPACT_%%USERNAME%%_?[[:space:]]*$/d' "$AUTH_KEYS" 2>/dev/null || true
-
-if ! grep -qxF "$NEW_KEY" "$AUTH_KEYS"; then
-    echo "$NEW_KEY" >> "$AUTH_KEYS"
-    echo KEY_ADDED
-else
-    echo KEY_ALREADY_EXISTS
-fi
-
-chmod go-w "$HOME_DIR"
-chmod 700 "$USER_SSH_DIR"
-chmod 600 "$AUTH_KEYS"
-chmod 644 "$KEY_TARGET_PUB"
-# (No chown of the home folder: it already belongs to this user, and a chown
-# could fail and abort the script if the group name differs from the user name.)
-# Not fatal either: a root-owned file an admin left in ~/.ssh would make it fail.
-chown -R "$ACTUAL_USER": "$USER_SSH_DIR" 2>/dev/null || true
-
-# Clean up stale pub files left by previous bug (extra underscore before .pub)
-STALE_PUB="$USER_SSH_DIR/id_ed25519_%%USERNAME%%_.pub"
-[ -f "$STALE_PUB" ] && rm -f "$STALE_PUB"
-
-rm -f "$REMOTE_TEMP"
-echo SSH_KEY_COPIED
-'@
-                                $remoteInstallScript = $remoteInstallScript.Replace('%%USERNAME%%', $State.UserName).Replace('%%REMOTE_TEMP%%', $remoteTemp)
-                                $remoteInstallScript = $remoteInstallScript -replace "`r`n","`n" -replace "`r","`n"
-                $cmdResult = Invoke-SSHCommand -SessionId $sshSession.SessionId -Command $remoteInstallScript -TimeOut 60 -ErrorAction Stop
-                Write-Log "Posh-SSH install exit=$($cmdResult.ExitStatus); output length=$($cmdResult.Output.Length)" 'Debug'
-                if ($cmdResult.Output -match 'SSH_KEY_COPIED') { $keyAuthorized = $true }
-                else { $poshSshErrorText = "The key setup script on the workstation did not finish (exit status $($cmdResult.ExitStatus)): $($cmdResult.Output -join ' ')" }
-            }
-        } catch {
-            # Keep the exception type and message (also of an inner exception): they tell us
-            # whether the password was wrong or the workstation could not be reached.
-            $ex = $_.Exception
-            $poshSshErrorText = "$($ex.GetType().FullName): $($ex.Message)"
-            if ($ex.InnerException) { $poshSshErrorText += " | $($ex.InnerException.GetType().FullName): $($ex.InnerException.Message)" }
-            Write-Log "Posh-SSH bootstrap failed: $poshSshErrorText" 'Warn'
-            # The type names are compared as text, because the Posh-SSH (SSH.NET) types do
-            # not exist in PowerShell until that module is loaded.
-            # Second case: Posh-SSH keeps its OWN list of trusted workstations (separate
-            # from OpenSSH's known_hosts). When the workstation's key changed (for example
-            # after a reinstall), Posh-SSH refuses it and SSH.NET reports a failed key
-            # exchange.
-            $exTypeNames = @($ex.GetType().Name; if ($ex.InnerException) { $ex.InnerException.GetType().Name })
-            if ($exTypeNames -contains 'SshAuthenticationException') {
-                # SSH.NET uses the same exception type when the workstation does not offer
-                # password login at all (the admin switched it off). The message then reads
-                # "No suitable authentication method found to complete authentication
-                # (publickey)". Counting that as a wrong password reopened the password
-                # dialog again and again (only Cancel ended it), so it gets its own message.
-                if ($poshSshErrorText -match 'No suitable authentication method') { $poshSshPasswordLoginOff = $true }
-                else { $poshSshAuthFailed = $true }
-            } elseif ($exTypeNames -contains 'SshConnectionException' -and $poshSshErrorText -match 'Key exchange negotiation failed|HostKeyNotVerifiable|fingerprint|host key') {
-                $poshSshHostKeyRejected = $true
-            }
-        } finally {
-            if ($sshSession) { try { Remove-SSHSession -SessionId $sshSession.SessionId -ErrorAction SilentlyContinue | Out-Null } catch { } }
-            if (Get-Variable tempKeyFile -Scope 0 -ErrorAction SilentlyContinue) { try { Remove-Item $tempKeyFile -Force -ErrorAction SilentlyContinue; Write-Log 'Removed temporary key file.' 'Debug' } catch { } }
-        }
-
-        # Posh-SSH was available and really tried, but did not succeed: tell the user the
-        # real reason. (Before, this fell through to "install PuTTY", even when the only
-        # problem was a mistyped password.) We do NOT then also try plink with the same
-        # password: a wrong password would be sent twice, which can get this PC blocked
-        # by the workstation's brute-force protection.
-        if (-not $keyAuthorized -and $poshSshUsed) {
-            $poshFailure = Get-SshFailureKind -Output $poshSshErrorText
-            if ($poshSshHostKeyRejected) {
-                $msg = "Posh-SSH did not accept the identity (SSH host key) of the workstation at $remoteIp. This usually means the workstation was reinstalled, but it can also mean that the connection is being intercepted. For your safety IMPACT did not log in.`n`nAsk the workstation admin whether the workstation was reinstalled. If it was, run this command in PowerShell 7 (pwsh) and then start IMPACT again:`n  Remove-SSHTrustedHost -HostName $remoteIp`n(older Posh-SSH versions: Remove-SSHTrustedHost -SSHHost $remoteIp)`n`nDetails: $poshSshErrorText"
-                # 'PowerShell 7 (pwsh)': Posh-SSH was installed from PowerShell 7, and the older
-                # Windows PowerShell 5.1 does not find modules installed there (see the
-                # 'Workstation identity changed' message near the top of this function).
-                Write-Log $msg 'Error'
-                [System.Windows.Forms.MessageBox]::Show($msg, 'Workstation identity changed', 'OK', 'Warning') | Out-Null
-                return $false
-            }
-            if ($poshSshPasswordLoginOff) {
-                # No retry here: typing the password again cannot help. The admin can add the
-                # public key by hand; after that the key login at the top of this function
-                # works and no password is needed. (The .pub file is safe to send: it is the
-                # public half of the key, not the private key.)
-                $msg = "The workstation at $remoteIp does not accept password logins (the admin has switched them off), so IMPACT cannot copy your SSH key there by itself. Typing the password again will not help.`n`nPlease ask the workstation admin to add your public SSH key to the account '$remoteUser'. Send them this file (it is safe to share, it is not your private key):`n  $($State.Paths.SshPublic)`n`nThen start IMPACT again.`n`nDetails: $poshSshErrorText"
-                Write-Log $msg 'Error'
-                [System.Windows.Forms.MessageBox]::Show($msg, 'Password login not allowed', 'OK', 'Warning') | Out-Null
-                return $false
-            }
-            if ($poshSshAuthFailed) {
-                Write-Log "Password for $remoteUser@$remoteIp was not accepted." 'Warn'
-                [System.Windows.Forms.MessageBox]::Show("The password for $remoteUser@$remoteIp was not accepted.`n`nPlease check it (is Caps Lock on?) and try again.", 'Wrong password', 'OK', 'Warning') | Out-Null
-                # Run the remote preparation again, so the password dialog appears again.
-                # This repeats only while the user keeps entering a password: pressing
-                # Cancel in the password dialog ends it.
-                return (Ensure-RemotePreparation -State $State)
-            }
-            $detail = if ($poshFailure -eq 'Unreachable') {
-                "The connection to the workstation failed or timed out. Please check that you are connected to the institute network (or the VPN) and that the workstation is switched on."
-            } else {
-                "Details: $poshSshErrorText"
-            }
-            $msg = "IMPACT could not copy your SSH key to the workstation ($remoteIp).`n`n$detail"
-            Write-Log $msg 'Error'
-            [System.Windows.Forms.MessageBox]::Show($msg, 'SSH key setup failed', 'OK', 'Error') | Out-Null
-            return $false
-        }
-
-        # Only reached when Posh-SSH is not available: fall back to PuTTY's plink.exe.
-        if (-not $keyAuthorized) {
-            $plink = Get-Command plink.exe -ErrorAction SilentlyContinue
-            if (-not $plink) {
-                $puttyPath = "${env:ProgramFiles}\PuTTY\plink.exe"
-                if (Test-Path $puttyPath) { $plink = Get-Command $puttyPath -ErrorAction SilentlyContinue }
-            }
-
-            if ($plink) {
-                # How plink is called, and why:
-                # - The password goes into a temporary file (-pwfile) instead of onto the
-                #   command line, where security logging and other programs could read it.
-                #   -pwfile needs PuTTY 0.77 or newer; an older plink stops with an
-                #   "unknown option" error, which is shown to the user below.
-                # - plink keeps its own list of trusted host keys, separate from OpenSSH,
-                #   and with -batch it refuses any host it has not seen before. So we pass
-                #   the host key that OpenSSH stored during the probe above (-hostkey).
-                # - The script gets Unix line endings: a Windows checkout of this file can
-                #   have CRLF, and bash cannot run lines that end in a carriage return.
-                # - plink is called directly (not via Start-Process) so that PowerShell
-                #   quotes every argument correctly, even when it contains spaces.
-                $pwFile = $null
-                $plinkOut = $null
-                $plinkExit = -1
-                try {
-                    $pwFile = New-TemporaryFile
-                    [System.IO.File]::WriteAllText($pwFile.FullName, $plainPw)
-                    $plinkArgs = @('-batch', '-ssh', '-pwfile', $pwFile.FullName)
-                    # Which host keys to give plink: OpenSSH stored only ONE key type during
-                    # the probe (the type it negotiated; the OpenSSH 8.1 of Windows 10 prefers
-                    # ECDSA), while PuTTY prefers Ed25519 and does not let the -hostkey list
-                    # change its choice. With only the stored fingerprint, plink then stopped
-                    # with "Host key did not appear in manually configured list". So we also
-                    # read the workstation's other host keys (ssh-keyscan), but trust them
-                    # only if they come from the same server that presented the key OpenSSH
-                    # already trusts; otherwise only the stored fingerprint is passed. (That
-                    # is the same level of trust as OpenSSH's 'accept-new' gives a key type
-                    # it has not seen before.)
-                    $getFingerprints = { param($Lines) @(@($Lines) | ForEach-Object { [regex]::Matches("$_", 'SHA256:[A-Za-z0-9+/=]+') } | ForEach-Object { $_.Value } | Select-Object -Unique) }
-                    $knownFps = @()
-                    try { $knownFps = @(& $getFingerprints @(& ssh-keygen -l -F $remoteIp 2>$null)) } catch { $knownFps = @() }
-                    $scannedFps = @()
-                    try { $scannedFps = @(& $getFingerprints @(& ssh-keyscan -T 10 -t ed25519,ecdsa,rsa $remoteIp 2>$null | & ssh-keygen -l -f - 2>$null)) } catch { $scannedFps = @() }
-                    $hostKeyFps = if (@($knownFps | Where-Object { $scannedFps -contains $_ }).Count -gt 0) { $scannedFps } else { $knownFps }
-                    Write-Log "plink host keys: known=$($knownFps -join ',') scanned=$($scannedFps -join ',')" 'Debug'
-                    foreach ($fp in $hostKeyFps) {
-                        $plinkArgs += @('-hostkey', $fp)
-                    }
-                    $plinkArgs += @($remoteHost, 'bash -s')
-                    $scriptLf = $remoteScript -replace "`r`n", "`n" -replace "`r", "`n"
-                    $plinkOut = $scriptLf | & $plink.Source @plinkArgs 2>&1
-                    $plinkExit = $LASTEXITCODE
-                } catch {
-                    $plinkOut = $_.Exception.Message
-                } finally {
-                    if ($pwFile) { Remove-Item $pwFile.FullName -Force -ErrorAction SilentlyContinue }
-                }
-                Write-Log "plink bootstrap exit=$plinkExit output=$plinkOut" 'Debug'
-                # Success needs both: exit code 0 AND the marker printed by the last line of
-                # the script (the exit code alone does not prove the script ran to the end).
-                if ($plinkExit -eq 0 -and ($plinkOut -match 'SSH_KEY_COPIED')) {
-                    $keyAuthorized = $true
-                } else {
-                    $plinkDetail = (@($plinkOut) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Last 3) -join ' '
-                    $msg = "IMPACT could not copy your SSH key to the workstation ($remoteIp) using PuTTY (plink).`n`nDetails: $plinkDetail`n`nThe easiest fix is the Posh-SSH PowerShell module: start IMPACT again and click 'Yes' when it offers to install Posh-SSH."
-                    Write-Log $msg 'Error'
-                    [System.Windows.Forms.MessageBox]::Show($msg, 'SSH key setup failed', 'OK', 'Error') | Out-Null
-                    return $false
-                }
-            } else {
-                $msg = "IMPACT needs the Posh-SSH PowerShell module to copy your SSH key to the workstation with your password, but the module is not available on this PC."
-                if ($poshSshErrorText) { $msg += "`n`nDetails: $poshSshErrorText" }
-                $msg += "`n`nStart IMPACT again and click 'Yes' when it offers to install Posh-SSH. If the installation fails (for example because the PowerShell Gallery is blocked on this PC), ask your IT support to install the Posh-SSH module, or install PuTTY 0.77 or newer."
-                [System.Windows.Forms.MessageBox]::Show($msg,'Password bootstrap unavailable','OK','Error') | Out-Null
-                Write-Log $msg 'Error'
-                return $false
-            }
-        }
-
-        if (-not $keyAuthorized) {
-            Write-Log 'Password-based bootstrap did not succeed.' 'Error'
-            return $false
-        }
-
-        # Whatever the setup step reported, the real test is whether the workstation now
-        # accepts our key. Check once more, so that a half-finished setup (for example
-        # wrong folder permissions on the workstation) is reported here clearly, instead
-        # of causing confusing errors in every later step.
-        $verifyOk = $false
-        $verifyOut = $null
-        try {
-            $verifyOut = & ssh @sshArgs "echo KEY_AUTH_OK" 2>&1
-            $verifyOk = ($LASTEXITCODE -eq 0 -and ($verifyOut -match 'KEY_AUTH_OK'))
-        } catch { $verifyOut = $_.Exception.Message }
-        if (-not $verifyOk) {
-            $msg = "Your SSH key was copied to the workstation ($remoteIp), but logging in with it still does not work.`n`nPlease contact the workstation admin. Details: $verifyOut"
-            Write-Log $msg 'Error'
-            [System.Windows.Forms.MessageBox]::Show($msg, 'SSH key setup failed', 'OK', 'Error') | Out-Null
-            return $false
-        }
+        Write-Log "The workstation refused the key of '$($State.UserName)' for the account '$remoteUser': $probeOut" 'Error'
+        Show-ImpactKeyNotEnrolledDialog -State $State -RemoteUser $remoteUser -RemoteIp $remoteIp
+        return $false
     }
+
+    # 4.1.1: ONE SSH call reads the site settings file of the workstation and the numbers of
+    # this account (spec 6.2 and 7.1). A workstation without a valid settings file is not
+    # prepared for version 2.1, and the preparation stops here.
+    $siteInfo = Get-ImpactRemoteSiteInfo -SshArgs $sshArgs
+    if (-not $siteInfo.Ok) {
+        Write-Log "Start-up check of the workstation failed ($($siteInfo.Problem)): $($siteInfo.Message)" 'Error'
+        $title = switch ($siteInfo.Problem) {
+            'GuiTooOld'        { 'New IMPACT version needed' }
+            'NotInSharedGroup' { 'Enrolment not finished' }
+            default            { 'Workstation not prepared' }
+        }
+        $contact = Get-ImpactAdminContactText -SiteSettings $siteInfo.Settings
+        $text = $siteInfo.Message
+        if ($siteInfo.Problem -notin @('GuiTooOld', 'NotInSharedGroup')) { $text += "`n`nPlease tell $contact." }
+        [System.Windows.Forms.MessageBox]::Show($text, $title, 'OK', 'Error') | Out-Null
+        return $false
+    }
+    # Keep what the later steps need: the settings, the numbers for the container, the
+    # home folder and the groups of the account.
+    $State.Metadata['SiteSettings']  = $siteInfo.Settings
+    $State.Metadata['RemoteUid']     = $siteInfo.Uid
+    $State.Metadata['RemoteSharedGid'] = $siteInfo.SharedGid
+    $State.Metadata['RemoteHome']    = $siteInfo.Home
+    $State.Metadata['RemoteGroups']  = $siteInfo.Groups
+    $adminContact = Get-ImpactAdminContactText -SiteSettings $siteInfo.Settings
+    # The folder with the person's repositories: REPO_BASE of the site settings.
+    $remoteRepoBase = Expand-ImpactRepoBase -Template $siteInfo.Settings['REPO_BASE'] -HomeFolder $siteInfo.Home -Account $siteInfo.Account
+    $State.RemoteRepoBase = $remoteRepoBase
+    Write-Log "Workstation settings read: account $($siteInfo.Account) (uid $($siteInfo.Uid)), shared group $($siteInfo.Settings['SHARED_GROUP']) (gid $($siteInfo.SharedGid)), repositories in $remoteRepoBase." 'Info'
 
     Write-Log "SSH key authorized on remote host for user $($State.UserName)." 'Info'
 
@@ -802,7 +455,7 @@ fi; true; } && echo KNOWN_HOSTS_OK
     # account is not allowed to use it (usually: not in the 'docker' group). That needs an
     # admin, not a daemon restart, so it gets its own message instead of the sudo prompt.
     $remoteDockerPermissionDenied = $false
-    $dockerPermissionMsg = "The workstation account '$remoteUser' is not allowed to use Docker on the workstation ($remoteIp): permission denied on the Docker socket.`n`nAsk the workstation admin to run:`n  sudo usermod -aG docker $remoteUser`n`nThen start IMPACT again."
+    $dockerPermissionMsg = "The workstation account '$remoteUser' is not allowed to use Docker on the workstation ($remoteIp): permission denied on the Docker socket.`n`nPlease ask $adminContact to finish your enrolment (the account must be in the group 'docker'), then start IMPACT again."
     try {
         $sshCheckArgs = @('-n', '-i', $State.Paths.SshPrivate, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=15', $remoteHost)
         $dockerVer = & ssh @sshCheckArgs 'docker version --format "{{.Server.Version}}"' 2>&1
@@ -845,80 +498,27 @@ fi; true; } && echo KNOWN_HOSTS_OK
         return $false
     }
 
-    # 4.1.6: Attempt to start Docker daemon if not running
+    # 4.1.6: Docker does not run on the workstation. Colleagues have no sudo there, so
+    # IMPACT does not offer to start it; it names the person to contact.
     if (-not $remoteDockerOk) {
-        $startChoice = [System.Windows.Forms.MessageBox]::Show(
-            "Docker daemon is not running on the remote workstation ($remoteIp).`n`nAttempt to start it? You will be prompted for the sudo password in the console.",
-            'Docker Daemon Not Running (Remote)', 'YesNo', 'Warning')
-
-        if ($startChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
-            Write-Log 'Attempting to start remote Docker daemon via sudo systemctl...' 'Info'
-            Write-Host ''
-            Write-Host '--- Enter the sudo password on the remote host when prompted ---' -ForegroundColor Yellow
-            try {
-                # Start-Process joins its arguments with plain spaces and quotes nothing, so a
-                # key path with a space (C:\Users\Max Mustermann\...) would be split in two and
-                # ssh would treat the second half as the host name. So we put double quotes
-                # around the path ourselves. Start-Process is kept on purpose: it gives ssh the
-                # real console, which the sudo password prompt (-t) needs.
-                $startArgs = @('-i', "`"$($State.Paths.SshPrivate)`"", '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=30', '-t', $remoteHost, 'sudo systemctl start docker')
-                $p = Start-Process -FilePath 'ssh' -ArgumentList $startArgs -Wait -PassThru -NoNewWindow
-                if ($p.ExitCode -eq 0) {
-                    Write-Log 'sudo systemctl start docker completed.' 'Info'
-                    # Wait briefly for the daemon socket to become available
-                    Start-Sleep -Seconds 3
-                    # Re-check
-                    $sshCheckArgs2 = @('-n', '-i', $State.Paths.SshPrivate, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=15', $remoteHost)
-                    $dockerVer2 = & ssh @sshCheckArgs2 'docker version --format "{{.Server.Version}}"' 2>&1
-                    if ($LASTEXITCODE -eq 0 -and $dockerVer2 -and $dockerVer2 -notmatch 'Cannot connect') {
-                        $remoteDockerOk = $true
-                        Write-Log "Remote Docker Engine started successfully (Server version: $dockerVer2)" 'Info'
-                    } else {
-                        # The daemon may now be running while the account still may not use it.
-                        $dockerVer2Text = (@($dockerVer2) | ForEach-Object { "$_" }) -join ' '
-                        Write-Log "Remote 'docker version' after start failed: $dockerVer2Text" 'Warn'
-                        if ($dockerVer2Text -match 'docker\.sock' -and $dockerVer2Text -match 'permission denied') { $remoteDockerPermissionDenied = $true }
-                    }
-                } else {
-                    Write-Log "sudo systemctl start docker exited with code $($p.ExitCode)" 'Warn'
-                }
-            } catch {
-                Write-Log "Failed to start remote Docker: $($_.Exception.Message)" 'Warn'
-            }
-            Write-Host '--- End of remote sudo session ---' -ForegroundColor Yellow
-            Write-Host ''
-        }
-
-        if (-not $remoteDockerOk) {
-            if ($remoteDockerPermissionDenied) {
-                [System.Windows.Forms.MessageBox]::Show($dockerPermissionMsg, 'Docker Permission Denied (Remote)', 'OK', 'Error') | Out-Null
-                return $false
-            }
-            [System.Windows.Forms.MessageBox]::Show(
-                "Docker daemon could not be started on the remote workstation ($remoteIp).`n`nStart it manually on the remote host:`n  sudo systemctl start docker`n  sudo systemctl enable docker",
-                'Docker Daemon Start Failed', 'OK', 'Error') | Out-Null
+        if ($remoteDockerPermissionDenied) {
+            [System.Windows.Forms.MessageBox]::Show($dockerPermissionMsg, 'Docker Permission Denied (Remote)', 'OK', 'Error') | Out-Null
             return $false
         }
+        [System.Windows.Forms.MessageBox]::Show(
+            "Docker does not run on the workstation ($remoteIp).`n`nPlease tell $adminContact, then start IMPACT again.",
+            'Docker not running (Remote)', 'OK', 'Error') | Out-Null
+        return $false
     }
 
-    # 4.1.7: Check docker group membership for the remote user
-    Write-Log 'Checking remote user docker group membership...' 'Info'
-    try {
-        $sshGroupArgs = @('-n', '-i', $State.Paths.SshPrivate, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=15', $remoteHost)
-        $groupsOutput = & ssh @sshGroupArgs 'groups' 2>&1
-        if ($LASTEXITCODE -eq 0 -and $groupsOutput) {
-            $groupList = $groupsOutput -split '\s+'
-            if ($groupList -contains 'docker') {
-                Write-Log "Remote user '$remoteUser' is in the docker group." 'Info'
-            } else {
-                Write-Log "Remote user '$remoteUser' is NOT in the docker group. Groups: $groupsOutput" 'Warn'
-                [System.Windows.Forms.MessageBox]::Show(
-                    "The remote user '$remoteUser' is not in the 'docker' group.`n`nDocker commands may fail with permission errors.`n`nFix this on the remote host:`n  sudo usermod -aG docker $remoteUser`n`nThen log out and back in (or reboot) for it to take effect.",
-                    'Docker Group Warning', 'OK', 'Warning') | Out-Null
-            }
-        }
-    } catch {
-        Write-Log "Could not check docker group membership: $($_.Exception.Message)" 'Debug'
+    # 4.1.7: Docker group membership of the account (from the start-up check above).
+    if (@($State.Metadata['RemoteGroups']) -ccontains 'docker') {
+        Write-Log "Remote user '$remoteUser' is in the docker group." 'Info'
+    } else {
+        Write-Log "Remote user '$remoteUser' is NOT in the docker group. Groups: $(@($State.Metadata['RemoteGroups']) -join ' ')" 'Warn'
+        [System.Windows.Forms.MessageBox]::Show(
+            "Your workstation account '$remoteUser' is not in the group 'docker', so Docker commands will fail.`n`nPlease ask $adminContact to finish your enrolment.",
+            'Docker Group Warning', 'OK', 'Warning') | Out-Null
     }
 
     return $true
@@ -2569,7 +2169,7 @@ function Show-ContainerManager {
         if ($State.ContainerLocation -eq 'LOCAL') {
             $sshKeyPath = $State.Paths.SshPrivate
         } else {
-            $sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey
+            $sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName -HomeFolder $State.Metadata['RemoteHome']).SshKey
         }
 
         # Removes the volumes created by THIS click when the start fails further down.

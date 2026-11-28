@@ -73,13 +73,10 @@ Describe 'New-SessionState' -Tag Unit {
         $state.PSObject.Properties.Name | Should -Contain 'Metadata'
     }
 
-    It 'Has a default RemoteUser that is a valid account name' {
-        # The shared account of the workstation. Its real name is a site value and is not
-        # written into the tests; this test checks that a default exists and has the shape
-        # of a Linux account name (lower case letters, digits, '_' and '-').
+    It 'Has no default workstation account (it is chosen in the location dialog)' {
+        # Version 2.1 has one personal account per person; there is no shared default.
         $state = New-SessionState
-        $state.RemoteUser | Should -Not -BeNullOrEmpty
-        $state.RemoteUser | Should -MatchExactly '^[a-z_][a-z0-9_-]*$'
+        $state.RemoteUser | Should -BeNullOrEmpty
     }
 
     It 'Has Paths hashtable with expected keys' {
@@ -3509,23 +3506,24 @@ Describe 'LOCAL start arguments: stored reference' -Tag Unit {
         Assert-MatchesStoredReference -Actual $actual -Expected $expected
     }
 
-    It 'REMOTE as it is today (bind mounts, port 8788, high compute, uid 1003 and gid 1004)' {
-        # This one reference is for the workstation (REMOTE) as it works TODAY. The
-        # redesign will change the REMOTE start command on purpose. When that happens,
-        # this reference is replaced deliberately, in the same change. Until then it
-        # shows that work on other parts did not alter REMOTE by accident.
+    It 'REMOTE in version 2.1 so far (bind mounts, port 8788, high compute, IMPACT_UID 1003 and IMPACT_GID 1004)' {
+        # This reference is for the workstation (REMOTE). The packages of version 2.1
+        # change the REMOTE start command on purpose, step by step; each change replaces
+        # this reference deliberately, in the same commit. In between it shows that work
+        # on other parts did not alter REMOTE by accident.
         # Differences to LOCAL that are pinned here: the port is published on all
-        # network interfaces (no '127.0.0.1:'), paths are used unchanged, the uid and
-        # gid of the workstation user are passed on, and '--cpus 32 -m 384g' is added
-        # for "High compute".
+        # network interfaces (no '127.0.0.1:'), paths are used unchanged, the numbers of
+        # the person's account and of the shared group are passed as IMPACT_UID and
+        # IMPACT_GID (docker_setup version 2; LOCAL keeps USERID and GROUPID), and
+        # '--cpus 32 -m 384g' is added for "High compute".
         $state = New-ReferenceState -Location 'REMOTE@192.0.2.10'
         $expected = @(
             'run', '-d', '--rm',
             '--name', 'IMPACTncd_Germany_alice',
             '-e', 'PASSWORD=Secret-pw1',
             '-e', 'DISABLE_AUTH=false',
-            '-e', 'USERID=1003',
-            '-e', 'GROUPID=1004',
+            '-e', 'IMPACT_UID=1003',
+            '-e', 'IMPACT_GID=1004',
             '-e', 'CONTAINER_REPO_NAME=IMPACTncd_Germany',
             '-e', 'SYNC_ENABLED=false',
             '-e', 'GIT_SSH_COMMAND=ssh -i /home/rstudio/.ssh/id_ed25519_alice -o IdentitiesOnly=yes -o UserKnownHostsFile=/home/rstudio/.ssh/known_hosts -o StrictHostKeyChecking=accept-new',
@@ -3932,7 +3930,7 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             synthDir     = @('$synthDir = Get-YamlPathValue -State $State -YamlPath $simDesign -Key ''synthpop_dir'' -BaseDir $baseDirForYaml')
             # The key file: first line LOCAL, second line REMOTE (see the next check).
             sshKeyPath   = @('$sshKeyPath = $State.Paths.SshPrivate',
-                             '$sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey')
+                             '$sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName -HomeFolder $State.Metadata[''RemoteHome'']).SshKey')
             # User id and group id: from Get-ContainerUserNumbers (1000 and 1000 in LOCAL,
             # the ids of the workstation account in REMOTE).
             containerUid = @('$containerUid = $userNumbers.Uid')
@@ -3942,7 +3940,7 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
         # One complete statement that must be in the code of the Start button exactly
         # once: it decides WHICH of the two key files is used. LOCAL must take the key
         # file on this PC.
-        $expectedKeyChoice = 'if ($State.ContainerLocation -eq ''LOCAL'') { $sshKeyPath = $State.Paths.SshPrivate } else { $sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey }'
+        $expectedKeyChoice = 'if ($State.ContainerLocation -eq ''LOCAL'') { $sshKeyPath = $State.Paths.SshPrivate } else { $sshKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName -HomeFolder $State.Metadata[''RemoteHome'']).SshKey }'
 
         $script:guardCalls.Count | Should -BeGreaterThan 0 -Because $script:guardReason
         foreach ($call in $script:guardCalls) {
@@ -3994,9 +3992,14 @@ Describe 'Get-RemoteAccountPaths' -Tag Unit {
         (Get-RemoteAccountPaths -RemoteUser 'shared-account').Home | Should -BeExactly '/home/shared-account'
     }
 
-    It 'Puts the repository folder below the home folder' {
-        $paths = Get-RemoteAccountPaths -RemoteUser 'shared-account'
-        $paths.RepoBase | Should -BeLike '/home/shared-account/*/Repositories'
+    It 'Puts the repository folder below the home folder (the default of REPO_BASE)' {
+        (Get-RemoteAccountPaths -RemoteUser 'shared-account').RepoBase | Should -BeExactly '/home/shared-account/Repositories'
+    }
+
+    It 'Uses the home folder that the workstation reported' {
+        $paths = Get-RemoteAccountPaths -RemoteUser 'alice' -UserName 'alice' -HomeFolder '/data/home/alice'
+        $paths.Home   | Should -BeExactly '/data/home/alice'
+        $paths.SshKey | Should -BeExactly '/data/home/alice/.ssh/id_ed25519_alice'
     }
 
     It 'Gives the key file of the person with -UserName, and none without it' {
@@ -4441,5 +4444,154 @@ Describe 'ConvertFrom-ImpactSiteSettings (the whole site settings file)' -Tag Un
             ($r.Errors -join ' ') | Should -Match 'lies inside the storage root'
             ($r.Errors -join ' ') | Should -Match 'at most 200 are allowed'
         }
+    }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  The personal account and the start-up check of the workstation (spec 5, 6.2, 7.1)
+# ═══════════════════════════════════════════════════════════════════════════════
+Describe 'Start-up check of the workstation (ConvertFrom-ImpactRemoteSiteInfo)' -Tag Unit {
+    BeforeAll {
+        $conf = @(
+            'IMPACT_CONF_VERSION=1', 'MIN_GUI_VERSION=2.1.0', 'ACCESS_MODE=tunnel',
+            'REPO_BASE=%h/Repositories', 'MODEL_DIR=/srv/impact/models', 'SHARED_GROUP=impact',
+            'SHARED_ROOTS=/srv/model-storage', 'MIN_FREE_GB=200', 'PORT_MIN=8787', 'PORT_MAX=8830',
+            'ADMIN_CONTACT=Alice Example'
+        ) -join "`n"
+        $script:confB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($conf + "`n"))
+        # The answer of the workstation, with a line of a login banner before it.
+        function New-SiteAnswer {
+            param([string]$ConfLine, [string]$Groups = 'alice impact docker', [string]$Gids = '1003 1004 999')
+            @('Welcome to the workstation', 'IMPACT_SITE_BEGIN', $ConfLine, 'HOME /home/alice', 'USER alice',
+              'UID 1003', "GIDS $Gids", "GROUPS $Groups", 'IMPACT_SITE_END')
+        }
+    }
+
+    It 'Reads the settings, the numbers and the groups of a prepared workstation' {
+        $answer = New-SiteAnswer -ConfLine "CONF $($script:confB64)"
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ A = $answer } {
+            param($A)
+            $r = ConvertFrom-ImpactRemoteSiteInfo -Lines $A -GuiVersion '2.1.0'
+            $r.Ok | Should -BeTrue
+            $r.Settings['SHARED_GROUP'] | Should -BeExactly 'impact'
+            $r.Uid | Should -BeExactly '1003'
+            $r.SharedGid | Should -BeExactly '1004'
+            $r.Home | Should -BeExactly '/home/alice'
+            $r.Groups | Should -Contain 'docker'
+        }
+    }
+
+    It 'Stops when the settings file does not exist' {
+        $answer = New-SiteAnswer -ConfLine 'CONF_MISSING'
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ A = $answer } {
+            param($A)
+            $r = ConvertFrom-ImpactRemoteSiteInfo -Lines $A -GuiVersion '2.1.0'
+            $r.Ok | Should -BeFalse
+            $r.Problem | Should -BeExactly 'ConfMissing'
+            $r.Message | Should -Match 'not prepared for IMPACT version 2.1'
+        }
+    }
+
+    It 'Stops when the settings file cannot be read' {
+        $answer = New-SiteAnswer -ConfLine 'CONF_UNREADABLE'
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ A = $answer } {
+            param($A)
+            (ConvertFrom-ImpactRemoteSiteInfo -Lines $A -GuiVersion '2.1.0').Problem | Should -BeExactly 'ConfUnreadable'
+        }
+    }
+
+    It 'Stops when the settings file breaks a rule, and names the rule' {
+        $bad = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("IMPACT_CONF_VERSION=1`n"))
+        $answer = New-SiteAnswer -ConfLine "CONF $bad"
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ A = $answer } {
+            param($A)
+            $r = ConvertFrom-ImpactRemoteSiteInfo -Lines $A -GuiVersion '2.1.0'
+            $r.Problem | Should -BeExactly 'ConfInvalid'
+            $r.Message | Should -Match 'MIN_GUI_VERSION is missing'
+        }
+    }
+
+    It 'Stops when this GUI is older than MIN_GUI_VERSION, and names the contact' {
+        $answer = New-SiteAnswer -ConfLine "CONF $($script:confB64)"
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ A = $answer } {
+            param($A)
+            $r = ConvertFrom-ImpactRemoteSiteInfo -Lines $A -GuiVersion '2.0.9'
+            $r.Problem | Should -BeExactly 'GuiTooOld'
+            $r.Message | Should -Match '2\.1\.0 or newer'
+            $r.Message | Should -Match 'Alice Example'
+        }
+    }
+
+    It 'Stops when the account is not in the shared group' {
+        $answer = New-SiteAnswer -ConfLine "CONF $($script:confB64)" -Groups 'alice docker' -Gids '1003 999'
+        InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ A = $answer } {
+            param($A)
+            (ConvertFrom-ImpactRemoteSiteInfo -Lines $A -GuiVersion '2.1.0').Problem | Should -BeExactly 'NotInSharedGroup'
+        }
+    }
+
+    It 'Says so when the answer is incomplete' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            (ConvertFrom-ImpactRemoteSiteInfo -Lines @('IMPACT_SITE_BEGIN', 'CONF_MISSING') -GuiVersion '2.1.0').Problem | Should -BeExactly 'NoAnswer'
+        }
+    }
+}
+
+Describe 'Version check, folder template, contact and default account' -Tag Unit {
+    It 'Compares the GUI version with MIN_GUI_VERSION as numbers' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Test-ImpactGuiVersionAllowed -GuiVersion '2.1.0' -MinGuiVersion '2.1.0' | Should -BeTrue
+            Test-ImpactGuiVersionAllowed -GuiVersion '2.10.0' -MinGuiVersion '2.9.0' | Should -BeTrue
+            Test-ImpactGuiVersionAllowed -GuiVersion '2.0.9' -MinGuiVersion '2.1.0' | Should -BeFalse
+            Test-ImpactGuiVersionAllowed -GuiVersion 'x' -MinGuiVersion '2.1.0' | Should -BeFalse
+        }
+    }
+
+    It 'Expands %h and %u in REPO_BASE' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Expand-ImpactRepoBase -Template '%h/Repositories' -HomeFolder '/home/alice' -Account 'alice' | Should -BeExactly '/home/alice/Repositories'
+            Expand-ImpactRepoBase -Template '/srv/repos/%u' -HomeFolder '/home/alice' -Account 'alice' | Should -BeExactly '/srv/repos/alice'
+        }
+    }
+
+    It 'Names the administrator, and the deputy when there is one' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Get-ImpactAdminContactText -SiteSettings @{ ADMIN_CONTACT = 'Alice'; DEPUTY_CONTACT = '' } | Should -BeExactly 'Alice'
+            Get-ImpactAdminContactText -SiteSettings @{ ADMIN_CONTACT = 'Alice'; DEPUTY_CONTACT = 'Bob' } | Should -BeExactly 'Alice (or Bob)'
+            Get-ImpactAdminContactText -SiteSettings $null | Should -BeExactly 'the workstation administrator'
+        }
+    }
+
+    It 'Takes the GitHub name as the default account only when it is a valid account name' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Get-ImpactDefaultAccountName -UserName 'Alice-Example' | Should -BeExactly 'alice-example'
+            Get-ImpactDefaultAccountName -UserName '1alice' | Should -BeNullOrEmpty
+            Get-ImpactDefaultAccountName -UserName ('a' * 33) | Should -BeNullOrEmpty
+        }
+    }
+}
+
+Describe 'User numbers and the variables of a REMOTE start (version 2.1)' -Tag Unit {
+    It 'Takes the numbers of the start-up check in REMOTE, without an ssh call' {
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.10'
+        $state.Metadata['RemoteUid'] = '1003'
+        $state.Metadata['RemoteSharedGid'] = '1004'
+        Mock ssh { throw 'no ssh call expected' } -ModuleName 'IMPACT_Docker_GUI'
+        $n = Get-ContainerUserNumbers -State $state
+        $n.Uid | Should -BeExactly '1003'
+        $n.Gid | Should -BeExactly '1004'
+    }
+
+    It 'Passes IMPACT_UID and IMPACT_GID in REMOTE, and USERID and GROUPID in LOCAL' {
+        $remote = New-TestSessionState -Location 'REMOTE@192.0.2.10'
+        $args1 = Build-DockerRunCommand -State $remote -Port '8788' -ContainerUid '1003' -ContainerGid '1004' -ImageName 'img' `
+            -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/model-storage/R/outputs' -SynthpopDir '/srv/model-storage/R/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/id_ed25519_alice'
+        $args1 | Should -Contain 'IMPACT_UID=1003'
+        $args1 | Should -Contain 'IMPACT_GID=1004'
+        ($args1 -join ' ') | Should -Not -Match 'USERID='
+        $local = New-TestSessionState -Location 'LOCAL'
+        $args2 = Build-DockerRunCommand -State $local -Port '8787' -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k'
+        $args2 | Should -Contain 'USERID=1000'
+        ($args2 -join ' ') | Should -Not -Match 'IMPACT_UID='
     }
 }

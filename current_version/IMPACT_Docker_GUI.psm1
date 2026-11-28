@@ -85,7 +85,7 @@ function Get-BuildInfo {
     # The footer shows these values so that a screenshot identifies which copy of the
     # tool a colleague is running. They must therefore describe THIS copy of the tool,
     # not the moment it was started or some other git repository around it.
-    $version = '2.0.0'
+    $version = '2.1.0'
     $built = $null
     $commit = $null
     $dirty = $false
@@ -144,7 +144,7 @@ function New-SessionState {
         Password          = $null
         RemoteHost        = $null
         RemoteHostIp      = $null
-        RemoteUser        = 'php-workstation'
+        RemoteUser        = $null   # the workstation account; chosen in the location dialog
         RemoteRepoBase    = $null
         ContainerLocation = $null  # "LOCAL" or "REMOTE@<ip>"
         SelectedRepo      = $null
@@ -323,8 +323,9 @@ function Get-RemoteAccountPaths {
     .DESCRIPTION
         The ONLY place that knows how the folders of a workstation account are laid out.
         Returns an object with:
-          Home      the home folder, /home/<account>
-          RepoBase  the folder that holds the model repositories of the account
+          Home      the home folder: -HomeFolder, else /home/<account>
+          RepoBase  the default folder of the model repositories (<home>/Repositories, the
+                    default of REPO_BASE); the remote preparation uses REPO_BASE itself
           SshKey    the copy of the person's private GitHub key in the account,
                     <home>/.ssh/id_ed25519_<GitHub user name> ($null without -UserName)
         Every other function and the GUI script take these paths from here.
@@ -339,12 +340,17 @@ function Get-RemoteAccountPaths {
     param(
         # Empty values are allowed and give the same text as before this function existed.
         [AllowNull()][AllowEmptyString()][string]$RemoteUser,
-        [AllowNull()][AllowEmptyString()][string]$UserName
+        [AllowNull()][AllowEmptyString()][string]$UserName,
+        # The home folder as the workstation reported it (start-up check of the remote
+        # preparation); without it, /home/<account>.
+        [AllowNull()][AllowEmptyString()][string]$HomeFolder
     )
-    $accountHome = "/home/$RemoteUser"
+    $accountHome = if ($HomeFolder) { $HomeFolder } else { "/home/$RemoteUser" }
     return [pscustomobject]@{
         Home     = $accountHome
-        RepoBase = "$accountHome/Schreibtisch/Repositories"
+        # The default of REPO_BASE (%h/Repositories). The remote preparation replaces it
+        # with REPO_BASE of the workstation's site settings.
+        RepoBase = "$accountHome/Repositories"
         SshKey   = if ($PSBoundParameters.ContainsKey('UserName')) { "$accountHome/.ssh/id_ed25519_$UserName" } else { $null }
     }
 }
@@ -358,8 +364,10 @@ function Get-ContainerUserNumbers {
         with Uid and Gid (both text).
         LOCAL: 1000 and 1000. Docker Desktop runs the containers in its own Linux layer,
         where these numbers are fine.
-        REMOTE: the numbers of the SSH account on the workstation ('id -u' and 'id -g' over
-        SSH). Then the container's rstudio user owns files with the same numbers as the
+        REMOTE: the number of the account and the number of the shared group, as the
+        start-up check of the remote preparation read them ($State.Metadata RemoteUid and
+        RemoteSharedGid). Without them (an older session state): 'id -u' and 'id -g' over
+        SSH. Then the container's rstudio user owns files with the same numbers as the
         account, and the container does not change the owner of mounted files (especially
         .git). If the numbers cannot be read, 1000 and 1000 stay, with a warning in the log.
     .PARAMETER State
@@ -368,6 +376,13 @@ function Get-ContainerUserNumbers {
     param([pscustomobject]$State)
     $containerUid = '1000'
     $containerGid = '1000'
+    # REMOTE, version 2.1: the start-up check of the remote preparation read the number of
+    # the account and the number of the shared group (SHARED_GROUP). The container gets
+    # them as IMPACT_UID and IMPACT_GID, so files it writes belong to the person and to
+    # the shared group.
+    if ($State.ContainerLocation -like 'REMOTE@*' -and $State.Metadata -and $State.Metadata['RemoteUid'] -and $State.Metadata['RemoteSharedGid']) {
+        return @{ Uid = [string]$State.Metadata['RemoteUid']; Gid = [string]$State.Metadata['RemoteSharedGid'] }
+    }
     if ($State.ContainerLocation -like 'REMOTE@*') {
         try {
             $remoteHost = Get-RemoteHostString -State $State
@@ -479,7 +494,7 @@ function Test-RemoteSSHKeyFiles {
     $remoteHost = Get-RemoteHostString -State $State
     Write-Log "Checking remote SSH key on $remoteHost" 'Info'
     $localKeyPath = $State.Paths.SshPrivate
-    $remoteKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName).SshKey
+    $remoteKeyPath = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -UserName $State.UserName -HomeFolder $State.Metadata['RemoteHome']).SshKey
     $remoteIp = if ($State.RemoteHostIp) { $State.RemoteHostIp } else { $remoteHost }
 
     # One ssh call whose remote command ALWAYS prints a marker once it runs on
@@ -1128,7 +1143,7 @@ function Get-YamlPathValue {
     # folder layout is assumed elsewhere in this tool. Local mode is left unchanged on purpose:
     # Test-AndCreateDirectory rejects such Linux-style paths there with a clear message.
     if ($State.ContainerLocation -like 'REMOTE@*' -and $State.RemoteUser -and $value -match '^~/') {
-        $value = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).Home + $value.Substring(1)
+        $value = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser -HomeFolder $State.Metadata['RemoteHome']).Home + $value.Substring(1)
     }
     Write-Log "Raw YAML value for '$Key': $value" 'Debug'
 
@@ -4104,6 +4119,206 @@ function ConvertFrom-ImpactSiteSettings {
     return @{ Settings = $settings; Errors = @(); Warnings = @($warnings) }
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  The site information of the workstation, read in ONE SSH call after the key
+#  login (spec 6.2 and 7.1): the site settings file and the numbers of the account
+# ══════════════════════════════════════════════════════════════════════════════
+
+function Test-ImpactGuiVersionAllowed {
+    <#
+    .SYNOPSIS
+        $true when this GUI's version is at least MIN_GUI_VERSION of the workstation.
+    .PARAMETER GuiVersion
+        The version of this GUI, for example 2.1.0.
+    .PARAMETER MinGuiVersion
+        MIN_GUI_VERSION from the site settings file (three numbers with dots).
+    #>
+    param([string]$GuiVersion, [string]$MinGuiVersion)
+    $gui = $null; $min = $null
+    if (-not [version]::TryParse($GuiVersion, [ref]$gui) -or -not [version]::TryParse($MinGuiVersion, [ref]$min)) { return $false }
+    return ($gui -ge $min)
+}
+
+function Expand-ImpactRepoBase {
+    <#
+    .SYNOPSIS
+        Replaces %h (the home folder) and %u (the account name) in REPO_BASE, as the
+        workstation commands do (impact_expand_repo_base_template).
+    .EXAMPLE
+        Expand-ImpactRepoBase -Template '%h/Repositories' -HomeFolder '/home/alice' -Account 'alice'
+        # -> '/home/alice/Repositories'
+    #>
+    param([string]$Template, [string]$HomeFolder, [string]$Account)
+    return $Template.Replace('%h', $HomeFolder).Replace('%u', $Account)
+}
+
+function Get-ImpactAdminContactText {
+    <#
+    .SYNOPSIS
+        The name for "contact the administrator" messages: ADMIN_CONTACT, and
+        DEPUTY_CONTACT when it is set, from the site settings; a general text when the
+        settings are not known (yet).
+    #>
+    param([hashtable]$SiteSettings)
+    if ($SiteSettings -and $SiteSettings['ADMIN_CONTACT']) {
+        if ($SiteSettings['DEPUTY_CONTACT']) { return "$($SiteSettings['ADMIN_CONTACT']) (or $($SiteSettings['DEPUTY_CONTACT']))" }
+        return [string]$SiteSettings['ADMIN_CONTACT']
+    }
+    return 'the workstation administrator'
+}
+
+# The command of the one SSH call. Every part prints a marker line first, so the
+# answer can be read even when the login prints extra lines (a message of the day).
+# The settings file is sent as base64 text, so its bytes arrive unchanged and the
+# GUI reads them by the same rules as the workstation (ConvertFrom-ImpactSiteSettings).
+$script:ImpactSiteInfoCommand = "printf 'IMPACT_SITE_BEGIN\n'; " +
+    "if [ -r /etc/impact/impact.conf ]; then printf 'CONF '; base64 -w0 /etc/impact/impact.conf; printf '\n'; " +
+    "elif [ -e /etc/impact/impact.conf ]; then printf 'CONF_UNREADABLE\n'; else printf 'CONF_MISSING\n'; fi; " +
+    "printf 'HOME %s\n' ""`$HOME""; printf 'USER %s\n' ""`$(id -un)""; printf 'UID %s\n' ""`$(id -u)""; " +
+    "printf 'GIDS %s\n' ""`$(id -G)""; printf 'GROUPS %s\n' ""`$(id -Gn)""; printf 'IMPACT_SITE_END\n'"
+
+function ConvertFrom-ImpactRemoteSiteInfo {
+    <#
+    .SYNOPSIS
+        Reads the answer of the one SSH call (see $script:ImpactSiteInfoCommand).
+    .DESCRIPTION
+        Returns a hashtable:
+          Ok          $true when the workstation is prepared for this GUI
+          Problem     $null, or one of NoAnswer, ConfMissing, ConfUnreadable, ConfInvalid,
+                      GuiTooOld, NotInSharedGroup
+          Message     a text for the person (in English, as all GUI texts)
+          Settings    the site settings (hashtable), when the file could be read
+          Errors      the rule violations of the file (for the log and the message)
+          Home, Account, Uid    the home folder, name and user number of the account
+          SharedGid   the number of the group SHARED_GROUP
+          Groups      the names of the account's groups
+    .PARAMETER Lines
+        The output lines of the SSH call.
+    .PARAMETER GuiVersion
+        The version of this GUI.
+    #>
+    param([AllowEmptyCollection()][string[]]$Lines = @(), [string]$GuiVersion)
+    $result = @{ Ok = $false; Problem = $null; Message = $null; Settings = $null; Errors = @()
+                 Home = $null; Account = $null; Uid = $null; SharedGid = $null; Groups = @() }
+    $inside = $false; $seenEnd = $false
+    $fields = @{}
+    foreach ($raw in @($Lines)) {
+        $line = "$raw".TrimEnd([char]13)
+        if ([string]::Equals($line, 'IMPACT_SITE_BEGIN', [System.StringComparison]::Ordinal)) { $inside = $true; continue }
+        if (-not $inside) { continue }
+        if ([string]::Equals($line, 'IMPACT_SITE_END', [System.StringComparison]::Ordinal)) { $seenEnd = $true; break }
+        $space = $line.IndexOf(' ')
+        $name = if ($space -lt 0) { $line } else { $line.Substring(0, $space) }
+        $fields[$name] = if ($space -lt 0) { '' } else { $line.Substring($space + 1) }
+    }
+    if (-not $seenEnd) {
+        $result.Problem = 'NoAnswer'
+        $result.Message = 'The workstation did not send the expected answer to the start-up check.'
+        return $result
+    }
+    $result.Home = $fields['HOME']; $result.Account = $fields['USER']; $result.Uid = $fields['UID']
+    $result.Groups = @(([string]$fields['GROUPS']).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+    $gids = @(([string]$fields['GIDS']).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+    if ($fields.ContainsKey('CONF_MISSING')) {
+        $result.Problem = 'ConfMissing'
+        $result.Message = 'This workstation is not prepared for IMPACT version 2.1: its settings file /etc/impact/impact.conf does not exist.'
+        return $result
+    }
+    if ($fields.ContainsKey('CONF_UNREADABLE') -or -not $fields.ContainsKey('CONF')) {
+        $result.Problem = 'ConfUnreadable'
+        $result.Message = 'This workstation is not prepared for IMPACT version 2.1: its settings file /etc/impact/impact.conf cannot be read by your account.'
+        return $result
+    }
+    try { $bytes = [Convert]::FromBase64String($fields['CONF']) } catch { $bytes = $null }
+    if ($null -eq $bytes) {
+        $result.Problem = 'ConfUnreadable'
+        $result.Message = 'The settings file of the workstation arrived damaged. Please try again.'
+        return $result
+    }
+    $parsed = ConvertFrom-ImpactSiteSettings -Bytes $bytes
+    if (-not $parsed.Settings) {
+        $result.Problem = 'ConfInvalid'
+        $result.Errors = @($parsed.Errors)
+        $result.Message = "The settings file of the workstation (/etc/impact/impact.conf) does not follow its rules:`n  - " + ($parsed.Errors -join "`n  - ")
+        return $result
+    }
+    $result.Settings = $parsed.Settings
+    $contact = Get-ImpactAdminContactText -SiteSettings $parsed.Settings
+    if (-not (Test-ImpactGuiVersionAllowed -GuiVersion $GuiVersion -MinGuiVersion $parsed.Settings['MIN_GUI_VERSION'])) {
+        $result.Problem = 'GuiTooOld'
+        $result.Message = "This workstation needs IMPACT version $($parsed.Settings['MIN_GUI_VERSION']) or newer; this is version $GuiVersion. Please install the new version (ask $contact)."
+        return $result
+    }
+    $index = [array]::IndexOf([string[]]$result.Groups, [string]$parsed.Settings['SHARED_GROUP'])
+    if ($index -lt 0 -or $index -ge $gids.Count) {
+        $result.Problem = 'NotInSharedGroup'
+        $result.Message = "Your workstation account '$($result.Account)' is not a member of the group '$($parsed.Settings['SHARED_GROUP'])', so it cannot use the shared storage. Please ask $contact to finish your enrolment."
+        return $result
+    }
+    $result.SharedGid = $gids[$index]
+    $result.Ok = $true
+    return $result
+}
+
+function Get-ImpactRemoteSiteInfo {
+    <#
+    .SYNOPSIS
+        Runs the one SSH call of the remote preparation and reads its answer.
+    .PARAMETER SshArgs
+        The ssh arguments up to and including the target (key, options, account@address).
+    .PARAMETER GuiVersion
+        The version of this GUI (default: from Get-BuildInfo).
+    #>
+    param([string[]]$SshArgs, [string]$GuiVersion)
+    if (-not $GuiVersion) { $GuiVersion = (Get-BuildInfo).Version }
+    $out = @()
+    try { $out = @(& ssh @SshArgs $script:ImpactSiteInfoCommand 2>&1 | ForEach-Object { "$_" }) } catch { $out = @("$($_.Exception.Message)") }
+    $info = ConvertFrom-ImpactRemoteSiteInfo -Lines $out -GuiVersion $GuiVersion
+    if ($info.Problem -eq 'NoAnswer') { Write-Log "Start-up check of the workstation gave no answer: $($out -join ' | ')" 'Error' }
+    return $info
+}
+
+function Show-ImpactKeyNotEnrolledDialog {
+    <#
+    .SYNOPSIS
+        Tells the person that the workstation account is not enrolled for this PC's key,
+        shows the public key with a copy button, and names the next step.
+    .DESCRIPTION
+        Version 2.1 never sends a password to the workstation: the administrator enrols
+        each person's public key (impact-add-user on the workstation). NonInteractive:
+        only the log line.
+    #>
+    param([pscustomobject]$State, [string]$RemoteUser, [string]$RemoteIp)
+    $publicKey = ''
+    try { $publicKey = "$(Get-Content -LiteralPath $State.Paths.SshPublic -Raw -ErrorAction Stop)".Trim() } catch { $publicKey = '' }
+    $text = "The workstation ($RemoteIp) did not accept the key of this PC for the account '$RemoteUser'.`r`n`r`n" +
+            "This means one of these:`r`n" +
+            "  - you are not enrolled on the workstation yet, or not with the key of this PC;`r`n" +
+            "  - the account name is not '$RemoteUser' (the administrator tells you your account name; enter it in the box 'Workstation account').`r`n`r`n" +
+            "Next step: send the public key below to the workstation administrator and ask to be enrolled with it. The public key is not secret; never send the file without '.pub'."
+    Write-Log "Key not enrolled for '$RemoteUser' on $RemoteIp; the person was asked to send the public key $($State.Paths.SshPublic)." 'Warn'
+    if ($script:NonInteractive) { return }
+    $form = New-Object System.Windows.Forms.Form -Property @{ Text = 'Not enrolled on the workstation'; Size = New-Object System.Drawing.Size(640, 430); FormBorderStyle = 'FixedDialog'; MaximizeBox = $false }
+    Set-FormCenterOnCurrentScreen -Form $form
+    Apply-ThemeToForm -Form $form
+    $label = New-Object System.Windows.Forms.TextBox -Property @{ Text = $text; Multiline = $true; ReadOnly = $true; BorderStyle = 'None'; Location = New-Object System.Drawing.Point(14, 12); Size = New-Object System.Drawing.Size(600, 180) }
+    Style-TextBox -TextBox $label
+    $form.Controls.Add($label)
+    $keyBox = New-Object System.Windows.Forms.TextBox -Property @{ Text = $publicKey; Multiline = $true; ReadOnly = $true; WordWrap = $true; Location = New-Object System.Drawing.Point(14, 200); Size = New-Object System.Drawing.Size(600, 110) }
+    Style-TextBox -TextBox $keyBox
+    $form.Controls.Add($keyBox)
+    $copy = New-Object System.Windows.Forms.Button -Property @{ Text = 'Copy public key'; Location = New-Object System.Drawing.Point(14, 325); Size = New-Object System.Drawing.Size(160, 34) }
+    Style-Button -Button $copy -Variant 'primary'
+    $copy.Add_Click({ if ($publicKey) { [System.Windows.Forms.Clipboard]::SetText($publicKey) } })
+    $form.Controls.Add($copy)
+    $close = New-Object System.Windows.Forms.Button -Property @{ Text = 'Close'; Location = New-Object System.Drawing.Point(494, 325); Size = New-Object System.Drawing.Size(120, 34); DialogResult = [System.Windows.Forms.DialogResult]::OK }
+    Style-Button -Button $close -Variant 'secondary'
+    $form.Controls.Add($close)
+    $form.AcceptButton = $close
+    [void]$form.ShowDialog()
+    $form.Dispose()
+}
+
 function Get-ImpactWorkstationPrefill {
     <#
     .SYNOPSIS
@@ -4142,6 +4357,21 @@ function Get-ImpactWorkstationPrefill {
     return @{ Address = $null; Account = $null; Source = $null }
 }
 
+function Get-ImpactDefaultAccountName {
+    <#
+    .SYNOPSIS
+        The workstation account a person gets by default: the GitHub user name in lower
+        case, when it is a valid Linux account name (^[a-z][-a-z0-9_]{0,31}$, spec 5).
+        Otherwise $null: then the administrator chose another name, and the person enters
+        it once in the box "Workstation account".
+    #>
+    param([string]$UserName)
+    if (-not $UserName) { return $null }
+    $name = $UserName.ToLowerInvariant()
+    if ($name -cmatch '^[a-z][-a-z0-9_]{0,31}\z') { return $name }
+    return $null
+}
+
 function Select-Location {
     param([pscustomobject]$State)
 
@@ -4156,10 +4386,17 @@ function Select-Location {
                 Write-Log 'NonInteractive: RemoteHostIp not pre-set for remote mode.' 'Error'
                 return 'cancel'
             }
+            # The personal account: pre-set on the state, else the default from the user name.
+            if (-not $State.RemoteUser) { $State.RemoteUser = Get-ImpactDefaultAccountName -UserName $State.UserName }
+            if (-not $State.RemoteUser) {
+                Write-Log 'NonInteractive: no workstation account pre-set, and the user name is no valid account name.' 'Error'
+                return 'cancel'
+            }
             $State.RemoteHost = New-RemoteHostString -RemoteUser $State.RemoteUser -Address $State.RemoteHostIp
+            # The real folder comes from REPO_BASE of the workstation (remote preparation).
             $State.RemoteRepoBase = if ($State.RemoteRepoBase) { $State.RemoteRepoBase } else { (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase }
         } else {
-            $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
+            $State.RemoteRepoBase = $null
         }
         return 'next'
     }
@@ -4225,6 +4462,17 @@ function Select-Location {
     Style-TextBox -TextBox $textRemoteIP
     $formConnection.Controls.Add($textRemoteIP)
 
+    # The personal account on the workstation (spec 5). Pre-filled: the account used last
+    # with this address (settings file), else the GitHub user name when it is a valid
+    # account name. The administrator tells a person whose account has another name.
+    $labelAccount = New-Object System.Windows.Forms.Label -Property @{ Text = 'Workstation account'; Location = New-Object System.Drawing.Point(190,154); Size = New-Object System.Drawing.Size(140,22) }
+    Style-Label -Label $labelAccount
+    $formConnection.Controls.Add($labelAccount)
+    $defaultAccount = if ($prefill.Account) { [string]$prefill.Account } else { [string](Get-ImpactDefaultAccountName -UserName $State.UserName) }
+    $textAccount = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(330,152); Size = New-Object System.Drawing.Size(120,24); Text = $defaultAccount }
+    Style-TextBox -TextBox $textAccount
+    $formConnection.Controls.Add($textAccount)
+
     $checkBoxDebug = New-Object System.Windows.Forms.CheckBox -Property @{ Text = 'Enable Debug Mode (show detailed progress messages)'; Location = New-Object System.Drawing.Point(20,180); Size = New-Object System.Drawing.Size(380,22); Checked = $false }
     Style-CheckBox -CheckBox $checkBoxDebug
     $formConnection.Controls.Add($checkBoxDebug)
@@ -4247,7 +4495,7 @@ function Select-Location {
         $State.ContainerLocation = 'LOCAL'
         $State.RemoteHost = $null
         $State.RemoteHostIp = $null
-        $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
+        $State.RemoteRepoBase = $null
         Write-Log 'User selected LOCAL container location.' 'Info'
         $formConnection.DialogResult = [System.Windows.Forms.DialogResult]::Yes
         $formConnection.Close()
@@ -4268,8 +4516,15 @@ function Select-Location {
             [System.Windows.Forms.MessageBox]::Show("'$userProvidedIP' is not a valid IP address.`n`nPlease enter four numbers from 0 to 255, separated by dots and without leading zeros (for example 192.168.1.100).", 'Invalid IP Format', 'OK', 'Error') | Out-Null
             return
         }
+        $account = $textAccount.Text.Trim()
+        if ($account -cnotmatch '^[a-z][-a-z0-9_]{0,31}\z') {
+            [System.Windows.Forms.MessageBox]::Show("'$account' is not a valid workstation account name.`n`nThe name starts with a lower-case letter, followed by up to 31 lower-case letters, digits, '-' or '_'. Usually it is your GitHub username in lower case; the administrator tells you when your account has another name.", 'Invalid account name', 'OK', 'Error') | Out-Null
+            return
+        }
+        $State.RemoteUser = $account
         $State.RemoteHostIp = $userProvidedIP
         $State.RemoteHost = New-RemoteHostString -RemoteUser $State.RemoteUser -Address $userProvidedIP
+        # The real folder comes from REPO_BASE of the workstation (remote preparation).
         $State.RemoteRepoBase = (Get-RemoteAccountPaths -RemoteUser $State.RemoteUser).RepoBase
         $State.ContainerLocation = "REMOTE@$userProvidedIP"
         Write-Log "User selected REMOTE container location at IP=$userProvidedIP." 'Info'
@@ -4515,10 +4770,18 @@ function Build-DockerRunCommand {
     # interfaces.
     $publishSpec = if ($State.ContainerLocation -eq 'LOCAL') { "127.0.0.1:${Port}:8787" } else { "${Port}:8787" }
 
+    # The user and group numbers of the container's user rstudio. LOCAL: USERID and
+    # GROUPID, the variables of the Rocker image (as in version 2.0). REMOTE: IMPACT_UID
+    # and IMPACT_GID, which docker_setup version 2 reads (spec 8.2): the numbers of the
+    # person's account and of the shared group, set without changing mounted folders.
+    $idArgs = if ($State.ContainerLocation -eq 'LOCAL') {
+        @('-e',"USERID=$ContainerUid",'-e',"GROUPID=$ContainerGid")
+    } else {
+        @('-e',"IMPACT_UID=$ContainerUid",'-e',"IMPACT_GID=$ContainerGid")
+    }
     $dockerArgs = @('run','-d','--rm','--name',$State.ContainerName,
         '-e',"PASSWORD=$($State.Password)",
-        '-e','DISABLE_AUTH=false',
-        '-e',"USERID=$ContainerUid",'-e',"GROUPID=$ContainerGid",
+        '-e','DISABLE_AUTH=false') + $idArgs + @(
         '-e',"CONTAINER_REPO_NAME=$($State.SelectedRepo)",
         '-e','SYNC_ENABLED=false',
         '-e',"GIT_SSH_COMMAND=$(Get-ContainerGitSshCommand -UserName $State.UserName)",
@@ -5053,6 +5316,11 @@ Export-ModuleMember -Function @(
     'Ensure-GitKeySetup'
     # Location
     'Select-Location'
+    'Get-ImpactDefaultAccountName'
+    'Get-ImpactRemoteSiteInfo'
+    'Show-ImpactKeyNotEnrolledDialog'
+    'Get-ImpactAdminContactText'
+    'Expand-ImpactRepoBase'
     # Container lifecycle (extracted)
     'ConvertTo-DockerSafeRepoName'
     'Build-DockerRunCommand'

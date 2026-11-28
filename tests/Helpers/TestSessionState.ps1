@@ -39,7 +39,10 @@ function New-TestSessionState {
         $ip = $Location -replace '^REMOTE@', ''
         $state.ContainerLocation = $Location
         $state.RemoteHostIp      = if ($RemoteHostIp) { $RemoteHostIp } else { $ip }
-        $state.RemoteHost        = "$($state.RemoteUser)@$($state.RemoteHostIp)"
+        # The personal account, as the location dialog sets it by default: the user name
+        # (the account of the RemoteE2E workstation container is 'testuser' as well).
+        $state.RemoteUser        = Get-ImpactDefaultAccountName -UserName $UserName
+        $state.RemoteHost        = New-RemoteHostString -RemoteUser $state.RemoteUser -Address $state.RemoteHostIp
     } else {
         $state.ContainerLocation = 'LOCAL'
     }
