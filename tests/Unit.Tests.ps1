@@ -5352,3 +5352,84 @@ Describe 'REMOTE images and the rebuild check (spec 6.5)' -Tag Unit {
         Get-ImpactRequiredSetupVersion | Should -Be 2
     }
 }
+
+Describe 'REMOTE repository list: Add repository and Update docker_setup (spec 7.1)' -Tag Unit {
+    It 'Reads the scan output and ignores other lines' {
+        $json = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('{"setup_version": 1}'))
+        $scan = ConvertFrom-ImpactRepoScanOutput -Lines @(
+            'Warning: Permanently added the host key',
+            "REPO`tModel-A`t1`t-",
+            "REPO`tOld Model`t1`t$json",
+            "REPO`tplain`t0`t-",
+            "MODEL`tModel-A",
+            "MODEL`tModel-B",
+            'SCAN_DONE')
+        $scan.Done | Should -BeTrue
+        $scan.Repos.Count | Should -Be 3
+        $scan.Repos[1].Name | Should -Be 'Old Model'
+        $scan.Repos[1].SetupVersion | Should -Be 1
+        $scan.Repos[1].ModelFileFound | Should -BeTrue
+        $scan.Repos[2].HasDockerSetup | Should -BeFalse
+        $scan.Models | Should -Be @('Model-A', 'Model-B')
+        (ConvertFrom-ImpactRepoScanOutput -Lines @("REPO`tA`t1`t-")).Done | Should -BeFalse
+    }
+    It 'Marks copies whose docker_setup is missing or too old' {
+        Get-ImpactRepoListText -Repo @{ Name = 'A'; HasDockerSetup = $true; SetupVersion = 2; ModelFileFound = $true } -RequiredVersion 2 | Should -Be 'A'
+        Get-ImpactRepoListText -Repo @{ Name = 'B'; HasDockerSetup = $true; SetupVersion = 1; ModelFileFound = $true } -RequiredVersion 2 | Should -Match 'B .*version 1: update needed'
+        Get-ImpactRepoListText -Repo @{ Name = 'C'; HasDockerSetup = $true; SetupVersion = 0; ModelFileFound = $false } -RequiredVersion 2 | Should -Match 'old version: update needed'
+        Get-ImpactRepoListText -Repo @{ Name = 'D'; HasDockerSetup = $false; SetupVersion = 0; ModelFileFound = $false } -RequiredVersion 2 | Should -Match 'no docker_setup'
+    }
+    It 'Reads the last result line of a workstation command' {
+        $result = ConvertFrom-ImpactResultLine -Lines @('Cloning...', 'IMPACT_RESULT status=error code=4 path=/x reason=busy', 'more', 'IMPACT_RESULT status=ok code=0 path=/home/alice/Repositories/Model-A reason=cloned')
+        $result.Status | Should -Be 'ok'
+        $result.Code | Should -Be 0
+        $result.Path | Should -Be '/home/alice/Repositories/Model-A'
+        $result.Reason | Should -Be 'cloned'
+        ConvertFrom-ImpactResultLine -Lines @('IMPACT_RESULT status=maybe code=0 path=/x reason=ok') | Should -BeNullOrEmpty
+        ConvertFrom-ImpactResultLine -Lines @() | Should -BeNullOrEmpty
+    }
+    It 'Explains the reasons in plain words and names the contact where the administrator must act' {
+        Get-ImpactWorkstationCommandMessage -Reason 'cloned' -Model 'Model-A' | Should -Match 'copy of Model-A is ready'
+        Get-ImpactWorkstationCommandMessage -Reason 'local_changes' -Model 'Model-A' | Should -Match 'not committed'
+        Get-ImpactWorkstationCommandMessage -Reason 'extras_clash' -Model 'Model-A' -Contact 'Admin (admin@example.org)' | Should -Match 'tell Admin \(admin@example.org\)'
+        Get-ImpactWorkstationCommandMessage -Reason 'something_new' -Model 'Model-A' -Contact 'Admin' | Should -Match "reason 'something_new'"
+    }
+    It 'Runs the command over SSH with the model and the GitHub name quoted' {
+        $global:ImpactTestSshCommand = $null
+        Mock ssh { $global:ImpactTestSshCommand = [string]$args[-1]; 'Cloning into...'; 'IMPACT_RESULT status=ok code=0 path=/home/alice/Repositories/Model-A reason=cloned' } -ModuleName 'IMPACT_Docker_GUI'
+        try {
+            $state = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.24'
+            $state.RemoteUser = 'alice'
+            $run = Invoke-ImpactWorkstationCommand -State $state -Command 'impact-get-repo' -Model "Model-A"
+            $run.Ok | Should -BeTrue
+            $run.Reason | Should -Be 'cloned'
+            $global:ImpactTestSshCommand | Should -Be "impact-get-repo 'Model-A' --github-name 'alice' 2>&1"
+        } finally {
+            Remove-Variable -Name ImpactTestSshCommand -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+    It 'Reports a missing result line' {
+        Mock ssh { 'ssh: connect to host 192.0.2.24 port 22: Connection timed out' } -ModuleName 'IMPACT_Docker_GUI'
+        $state = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.24'
+        $run = Invoke-ImpactWorkstationCommand -State $state -Command 'impact-update-setup' -Model 'Model-A'
+        $run.Ok | Should -BeFalse
+        $run.Message | Should -Match 'no result line'
+    }
+    It 'Lists copies and models of real folders' -Skip:($IsWindows -or -not (Get-Command bash -ErrorAction SilentlyContinue)) {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) "impact scan $([guid]::NewGuid().ToString('N').Substring(0,6))"
+        try {
+            $base = Join-Path $root 'Repositories'; $models = Join-Path $root 'models'
+            New-Item -ItemType Directory -Force -Path (Join-Path $base 'New-Model/docker_setup'), (Join-Path $base 'Old Model/docker_setup'), (Join-Path $base 'X.partial'), (Join-Path $base '.hidden'), (Join-Path $models 'New-Model'), (Join-Path $models 'NoConf') | Out-Null
+            Set-Content -LiteralPath (Join-Path $base 'New-Model/docker_setup/impact_model.json') -Value '{"setup_version": 2}'
+            Set-Content -LiteralPath (Join-Path $models 'New-Model/model.conf') -Value 'STORAGE_NAME=New'
+            $scan = ConvertFrom-ImpactRepoScanOutput -Lines @(& bash -c (Get-ImpactRepoScanCommand -RepoBase $base -ModelDir $models))
+            $scan.Done | Should -BeTrue
+            @($scan.Repos | ForEach-Object { $_.Name }) | Should -Be @('New-Model', 'Old Model')
+            $scan.Repos[0].SetupVersion | Should -Be 2
+            $scan.Repos[1].ModelFileFound | Should -BeFalse
+            $scan.Models | Should -Be @('New-Model')
+        } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

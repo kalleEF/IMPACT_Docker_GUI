@@ -243,50 +243,38 @@ fi; true; } && echo KNOWN_HOSTS_OK
     try { $khOut = & ssh @sshArgs $khCmd 2>&1 } catch { $khOut = $_.Exception.Message }
     if (-not ($khOut -match 'KNOWN_HOSTS_OK')) { Write-Log "Remote known_hosts check may have failed: $khOut" 'Warn' }
 
-    # 4.1.2: Scan remote repo list
-    Write-Log "Scanning remote repositories at $remoteRepoBase" 'Info'
-    # 'find' prints one folder name per line and nothing at all for an empty folder.
-    # (The old 'ls | xargs basename' printed "basename: missing operand" for an empty
-    # folder, and split folder names that contain spaces.) Hidden folders are skipped,
-    # -xtype d also accepts links to folders, and the base path is single-quoted so
-    # spaces in it are safe.
-    $quotedRepoBase = "'" + $remoteRepoBase.Replace("'", "'\''") + "'"
-    $listScript = "find $quotedRepoBase -mindepth 1 -maxdepth 1 -xtype d ! -name '.*' -printf '%f\n'"
-    $repoScanOut = $null
-    try {
-        $repoScanOut = & ssh @sshArgs $listScript 2>&1
-    } catch {
-        # Keep the error as an ErrorRecord (not a plain string), so it is reported
-        # below but can never be mistaken for a repository name.
-        $repoScanOut = $_
-    }
-    $repoScanExit = $LASTEXITCODE
-    # @(...) so that $repoList is ALWAYS an array: with exactly one repository it would
-    # otherwise be a plain string, and .Count on it crashes the app under StrictMode.
-    # ConvertTo-RemoteRepoList also drops ssh/find error lines, so they never appear
-    # in the list as if they were repositories.
-    $repoList = @(ConvertTo-RemoteRepoList -Output $repoScanOut)
-    $repoScanErrors = (@($repoScanOut) | Where-Object { $_ -isnot [string] } | ForEach-Object { "$_" }) -join ' | '
-    if ($repoScanErrors) { Write-Log "Repo scan messages (exit=$repoScanExit): $repoScanErrors" 'Warn' }
-
-    Write-Log "Remote repo count discovered: $($repoList.Count)" 'Debug'
-
-    if ($repoList.Count -eq 0) {
-        # Tell the user what happened instead of silently going back to the location dialog.
-        if ((Get-SshFailureKind -Output $repoScanOut) -eq 'Unreachable' -or $repoScanExit -eq 255) {
-            $msg = "IMPACT lost the connection to the workstation ($remoteIp) while looking for repositories.`n`nPlease check the network or VPN connection and try again."
-        } else {
-            $msg = "No repositories were found in $remoteRepoBase on the workstation ($remoteIp).`n`nAsk the workstation admin to clone the IMPACT repository (for example IMPACTncd_Germany) into that folder, then try again."
+    # 4.1.2: The person's repository copies and the models of the workstation, in one SSH
+    # call (spec 7.1): folders under REPO_BASE with the version of their docker_setup,
+    # and the folders of MODEL_DIR that hold a model.conf. The dialog always opens, also
+    # with no copy yet: "Add repository" makes one.
+    $modelDir = [string]$siteInfo.Settings['MODEL_DIR']
+    $repoUi = @{ Repos = @(); Models = @(); ByText = @{} }
+    # Fills $repoUi from a new scan. Returns $false when the workstation did not answer.
+    $scanRepos = {
+        $scanOut = @()
+        try { $scanOut = @(& ssh @sshArgs (Get-ImpactRepoScanCommand -RepoBase $remoteRepoBase -ModelDir $modelDir) 2>&1 | ForEach-Object { "$_" }) } catch { $scanOut = @("$($_.Exception.Message)") }
+        $scan = ConvertFrom-ImpactRepoScanOutput -Lines $scanOut
+        if (-not $scan.Done) {
+            Write-Log "Repository scan did not finish: $(($scanOut | Select-Object -Last 5) -join ' | ')" 'Error'
+            return $false
         }
-        Write-Log "No repositories found under $remoteRepoBase (exit=$repoScanExit): $repoScanErrors" 'Error'
-        [System.Windows.Forms.MessageBox]::Show($msg, 'No repositories found', 'OK', 'Error') | Out-Null
+        $repoUi.Repos = @($scan.Repos)
+        $repoUi.Models = @($scan.Models)
+        $repoUi.ByText = @{}
+        foreach ($repo in $repoUi.Repos) { $repoUi.ByText[(Get-ImpactRepoListText -Repo $repo)] = $repo }
+        Write-Log "Remote repositories: $(@($repoUi.Repos | ForEach-Object { $_.Name }) -join ', '); models: $($repoUi.Models -join ', ')" 'Debug'
+        return $true
+    }
+    Write-Log "Scanning remote repositories at $remoteRepoBase" 'Info'
+    if (-not (& $scanRepos)) {
+        [System.Windows.Forms.MessageBox]::Show("IMPACT lost the connection to the workstation ($remoteIp) while looking for repositories.`n`nPlease check the network or VPN connection and try again.", 'No answer from the workstation', 'OK', 'Error') | Out-Null
         return $false
     }
 
     # 4.1.3: Repo selection dialog
     $formRepo = New-Object System.Windows.Forms.Form -Property @{
         Text = 'Select Remote Repository'
-        Size = New-Object System.Drawing.Size(430,340)
+        Size = New-Object System.Drawing.Size(430,400)
         FormBorderStyle = 'FixedDialog'
         MaximizeBox = $false
     }
@@ -303,7 +291,7 @@ fi; true; } && echo KNOWN_HOSTS_OK
 
     $listBox = New-Object System.Windows.Forms.ListBox -Property @{
         Location = New-Object System.Drawing.Point(14,50)
-        Size = New-Object System.Drawing.Size(390,190)
+        Size = New-Object System.Drawing.Size(390,170)
         SelectionMode = 'One'
         BorderStyle = 'FixedSingle'
     }
@@ -311,12 +299,94 @@ fi; true; } && echo KNOWN_HOSTS_OK
     $listBox.BackColor = $palette.Panel
     $listBox.ForeColor = $palette.Text
     $listBox.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Regular)
-    $listBox.Items.AddRange([object[]]$repoList)
     $formRepo.Controls.Add($listBox)
+
+    # A note under the list: empty list, or a copy whose docker_setup is too old.
+    $labelNote = New-Object System.Windows.Forms.Label -Property @{
+        Text = ''
+        Location = New-Object System.Drawing.Point(14,224)
+        Size = New-Object System.Drawing.Size(390,32)
+    }
+    Style-Label -Label $labelNote
+    $formRepo.Controls.Add($labelNote)
+
+    $buttonAdd = New-Object System.Windows.Forms.Button -Property @{ Text = 'Add repository'; Location = New-Object System.Drawing.Point(14,262); Size = New-Object System.Drawing.Size(140,32) }
+    $buttonUpdate = New-Object System.Windows.Forms.Button -Property @{ Text = 'Update docker_setup'; Location = New-Object System.Drawing.Point(164,262); Size = New-Object System.Drawing.Size(160,32); Enabled = $false }
+    Style-Button -Button $buttonAdd -Variant 'secondary'
+    Style-Button -Button $buttonUpdate -Variant 'secondary'
+    $formRepo.Controls.Add($buttonAdd)
+    $formRepo.Controls.Add($buttonUpdate)
+
+    # Shows the copies of $repoUi in the list and selects one by folder name.
+    $fillList = {
+        param([string]$SelectName)
+        $listBox.Items.Clear()
+        foreach ($repo in $repoUi.Repos) { [void]$listBox.Items.Add((Get-ImpactRepoListText -Repo $repo)) }
+        if ($SelectName) {
+            foreach ($text in $repoUi.ByText.Keys) { if ($repoUi.ByText[$text].Name -ceq $SelectName) { $listBox.SelectedItem = $text } }
+        }
+        if ($listBox.Items.Count -eq 0) { $labelNote.Text = "You have no repository on the workstation yet. Press 'Add repository' to copy a model from GitHub." }
+        elseif (-not $listBox.SelectedItem) { $labelNote.Text = '' }
+    }
+    $listBox.Add_SelectedIndexChanged({
+        $repo = if ($listBox.SelectedItem) { $repoUi.ByText[[string]$listBox.SelectedItem] } else { $null }
+        $tooOld = [bool]($repo -and $repo.HasDockerSetup -and $repo.SetupVersion -lt (Get-ImpactRequiredSetupVersion))
+        $buttonUpdate.Enabled = $tooOld
+        $labelNote.Text = if ($tooOld) { "The docker_setup of this copy is too old to start on the workstation. Press 'Update docker_setup'." } else { '' }
+    })
+    & $fillList ''
+
+    # "Add repository": the models of the workstation that the person has no copy of yet;
+    # impact-get-repo copies the chosen one from GitHub into REPO_BASE.
+    $buttonAdd.Add_Click({
+        $haveNames = @($repoUi.Repos | ForEach-Object { $_.Name })
+        $available = @($repoUi.Models | Where-Object { $haveNames -notcontains $_ })
+        if ($repoUi.Models.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show("No models are set up on the workstation yet. Please tell $adminContact.", 'Add repository', 'OK', 'Information') | Out-Null
+            return
+        }
+        if ($available.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show('You already have a copy of every model of the workstation.', 'Add repository', 'OK', 'Information') | Out-Null
+            return
+        }
+        $model = Show-ImpactChoice -Title 'Add repository' -Choices $available -Text 'Which model do you want a copy of? IMPACT copies it from GitHub into your repository folder on the workstation, together with the model files that are not on GitHub. This can take a few minutes.'
+        if (-not $model) { return }
+        $formRepo.UseWaitCursor = $true
+        $labelNote.Text = "Copying $model from GitHub..."
+        $formRepo.Refresh()
+        try {
+            $run = Invoke-ImpactWorkstationCommand -State $State -Command 'impact-get-repo' -Model $model
+        } finally {
+            $formRepo.UseWaitCursor = $false
+        }
+        [void](& $scanRepos)
+        & $fillList $model
+        $icon = if ($run.Ok) { 'Information' } else { 'Warning' }
+        [System.Windows.Forms.MessageBox]::Show($run.Message, 'Add repository', 'OK', $icon) | Out-Null
+    })
+
+    # "Update docker_setup": impact-update-setup copies the current docker_setup from GitHub
+    # into the selected copy (staged, committed with the next commit).
+    $buttonUpdate.Add_Click({
+        $repo = if ($listBox.SelectedItem) { $repoUi.ByText[[string]$listBox.SelectedItem] } else { $null }
+        if (-not $repo) { return }
+        $formRepo.UseWaitCursor = $true
+        $labelNote.Text = "Updating docker_setup of $($repo.Name)..."
+        $formRepo.Refresh()
+        try {
+            $run = Invoke-ImpactWorkstationCommand -State $State -Command 'impact-update-setup' -Model $repo.Name
+        } finally {
+            $formRepo.UseWaitCursor = $false
+        }
+        [void](& $scanRepos)
+        & $fillList $repo.Name
+        $icon = if ($run.Ok) { 'Information' } else { 'Warning' }
+        [System.Windows.Forms.MessageBox]::Show($run.Message, 'Update docker_setup', 'OK', $icon) | Out-Null
+    })
 
     $buttonOk = New-Object System.Windows.Forms.Button -Property @{
         Text = 'Select'
-        Location = New-Object System.Drawing.Point(216,260)
+        Location = New-Object System.Drawing.Point(216,310)
         Size = New-Object System.Drawing.Size(90,32)
     }
     Style-Button -Button $buttonOk -Variant 'primary'
@@ -324,7 +394,7 @@ fi; true; } && echo KNOWN_HOSTS_OK
 
     $buttonCancel = New-Object System.Windows.Forms.Button -Property @{
         Text = 'Cancel'
-        Location = New-Object System.Drawing.Point(320,260)
+        Location = New-Object System.Drawing.Point(320,310)
         Size = New-Object System.Drawing.Size(90,32)
         DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     }
@@ -348,7 +418,8 @@ fi; true; } && echo KNOWN_HOSTS_OK
         return $false
     }
 
-    $selectedRepo = [string]$listBox.SelectedItem
+    # The folder name of the chosen line (the line may carry a note behind the name).
+    $selectedRepo = [string]$repoUi.ByText[[string]$listBox.SelectedItem].Name
 
     # The folder name is reused as the container name, the image name and the folder name
     # inside the container. Folder names with spaces, brackets or umlauts (for example

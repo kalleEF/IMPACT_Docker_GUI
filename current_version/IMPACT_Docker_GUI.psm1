@@ -5890,6 +5890,172 @@ function Test-ImpactCommitTouchesFolder {
     return [bool](@(Invoke-ImpactRemoteText -State $State -Command $command | Where-Object { "$_".Trim() }).Count -gt 0)
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  Repository list in REMOTE (spec 7.1): the person's copies, the models of the
+#  workstation, "Add repository" and "Update docker_setup"
+# ══════════════════════════════════════════════════════════════════════════════
+
+function Get-ImpactRepoScanCommand {
+    <#
+    .SYNOPSIS
+        The shell command that lists, in one SSH call, the person's repository copies and
+        the models of the workstation.
+    .DESCRIPTION
+        Output lines (fields separated by a TAB):
+          REPO   <folder>  <1 when docker_setup exists, else 0>  <impact_model.json in base64, or ->
+          MODEL  <model folder in MODEL_DIR that holds a model.conf>
+          SCAN_DONE   (last line; it shows that the scan ran to the end)
+        Hidden folders and unfinished copies of impact-get-repo (<model>.partial) are left
+        out. A missing repository folder simply gives no REPO lines.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoBase,
+        [Parameter(Mandatory)][string]$ModelDir
+    )
+    $base = ConvertTo-PosixShellLiteral -Value $RepoBase
+    $models = ConvertTo-PosixShellLiteral -Value $ModelDir
+    return @(
+        "base=$base; models=$models"
+        "find `"`$base`" -mindepth 1 -maxdepth 1 -xtype d ! -name '.*' ! -name '*.partial' -printf '%f\n' 2>/dev/null | LC_ALL=C sort | while IFS= read -r d; do"
+        "  f=`"`$base/`$d/docker_setup/impact_model.json`"; j=-; s=0"
+        "  [ -d `"`$base/`$d/docker_setup`" ] && s=1"
+        "  [ -f `"`$f`" ] && j=`$(base64 -w0 < `"`$f`" 2>/dev/null)"
+        "  printf 'REPO\t%s\t%s\t%s\n' `"`$d`" `"`$s`" `"`${j:--}`""
+        'done'
+        "find `"`$models`" -mindepth 1 -maxdepth 1 -xtype d ! -name '.*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort | while IFS= read -r m; do"
+        "  [ -f `"`$models/`$m/model.conf`" ] && printf 'MODEL\t%s\n' `"`$m`""
+        'done'
+        'echo SCAN_DONE'
+    ) -join "`n"
+}
+
+function ConvertFrom-ImpactRepoScanOutput {
+    <#
+    .SYNOPSIS
+        Reads the output of Get-ImpactRepoScanCommand.
+    .OUTPUTS
+        @{ Done; Repos = @(@{ Name; HasDockerSetup; SetupVersion; ModelFileFound }); Models = @(names) }
+        Lines of any other form (for example messages of ssh) are ignored.
+    #>
+    param([string[]]$Lines = @())
+    $repos = New-Object System.Collections.Generic.List[hashtable]
+    $models = New-Object System.Collections.Generic.List[string]
+    $done = $false
+    foreach ($line in $Lines) {
+        $text = ([string]$line).TrimEnd("`r")
+        if ($text -ceq 'SCAN_DONE') { $done = $true; continue }
+        $fields = $text -split "`t"
+        if ($fields.Count -eq 4 -and $fields[0] -ceq 'REPO' -and $fields[1]) {
+            $modelText = ''
+            if ($fields[3] -and $fields[3] -ne '-') {
+                try { $modelText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($fields[3])) } catch { $modelText = '' }
+            }
+            $info = ConvertFrom-ImpactModelFileText -Text $modelText
+            $repos.Add(@{ Name = $fields[1]; HasDockerSetup = ($fields[2] -eq '1'); SetupVersion = $info.SetupVersion; ModelFileFound = $info.Found })
+        } elseif ($fields.Count -eq 2 -and $fields[0] -ceq 'MODEL' -and $fields[1]) {
+            $models.Add($fields[1])
+        }
+    }
+    return @{ Done = $done; Repos = $repos.ToArray(); Models = $models.ToArray() }
+}
+
+function Get-ImpactRepoListText {
+    <#
+    .SYNOPSIS
+        The line of one repository copy in the list: its name, with a note when its
+        docker_setup is missing or older than this GUI needs in REMOTE.
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Repo,
+        [int]$RequiredVersion = (Get-ImpactRequiredSetupVersion)
+    )
+    if (-not $Repo.HasDockerSetup) { return "$($Repo.Name)   (no docker_setup)" }
+    if ($Repo.SetupVersion -lt $RequiredVersion) {
+        $shown = if ($Repo.ModelFileFound) { "version $($Repo.SetupVersion)" } else { 'old version' }
+        return "$($Repo.Name)   (docker_setup $($shown): update needed)"
+    }
+    return [string]$Repo.Name
+}
+
+function ConvertFrom-ImpactResultLine {
+    <#
+    .SYNOPSIS
+        Reads the last result line of impact-get-repo or impact-update-setup:
+        'IMPACT_RESULT status=<ok|error> code=<exit code> path=<path> reason=<word>'.
+    .OUTPUTS
+        @{ Status; Code; Path; Reason }, or $null when there is no such line.
+    #>
+    param([string[]]$Lines = @())
+    for ($i = $Lines.Count - 1; $i -ge 0; $i--) {
+        if (([string]$Lines[$i]).Trim() -cmatch '^IMPACT_RESULT status=(ok|error) code=(\d+) path=(\S*) reason=([a-z0-9_]*)$') {
+            return @{ Status = $Matches[1]; Code = [int]$Matches[2]; Path = $Matches[3]; Reason = $Matches[4] }
+        }
+    }
+    return $null
+}
+
+function Get-ImpactWorkstationCommandMessage {
+    <#
+    .SYNOPSIS
+        A plain message for the reason word of impact-get-repo or impact-update-setup.
+    #>
+    param(
+        [string]$Reason,
+        [Parameter(Mandatory)][string]$Model,
+        [string]$Contact = 'the administrator'
+    )
+    switch ($Reason) {
+        'cloned'        { return "Your copy of $Model is ready." }
+        'updated'       { return "docker_setup of your copy of $Model was updated. The new files are staged and go to GitHub with your next commit (for example at Stop). The next Start builds your image again." }
+        'up_to_date'    { return "docker_setup of your copy of $Model is already up to date." }
+        'exists'        { return "You already have a copy of $Model in your repository folder." }
+        'target_in_use' { return "Another folder in your repository folder is called $Model. Rename or remove it first." }
+        'no_copy'       { return "You have no copy of $Model in your repository folder." }
+        'local_changes' { return "Your copy of $Model has changes in docker_setup that are not committed. Commit or undo them first (for example in the RStudio Git pane), then update again." }
+        { $_ -in @('no_key', 'several_keys', 'key_unusable') } { return "Your key copy on the workstation is missing or cannot be used. Close IMPACT and start it again: the remote preparation sets up the key copy." }
+        { $_ -in @('key_refused', 'no_access') } { return "GitHub refused your key for the repository of $Model. Check that your key is added to GitHub (https://github.com/settings/keys) and that you have access to the repository; if it is private, $Contact can arrange access." }
+        'network'       { return 'The workstation could not reach GitHub. Please try again later.' }
+        'busy'          { return 'Another command works in your repository folder right now. Please try again in a minute.' }
+        'interrupted'   { return 'The command was interrupted (for example by a lost connection). Please try again.' }
+        { $_ -in @('host_key', 'branch_missing', 'wrong_origin', 'no_docker_setup', 'extras_invalid', 'extras_clash', 'extras_not_ignored', 'unknown_model', 'model_invalid', 'not_member', 'not_prepared') } {
+            return "The workstation is not set up correctly for $Model (reason: $Reason). Please tell $Contact."
+        }
+        default         { return "The command on the workstation ended with the reason '$Reason'. The details are in the log file; please tell $Contact if this happens again." }
+    }
+}
+
+function Invoke-ImpactWorkstationCommand {
+    <#
+    .SYNOPSIS
+        Runs impact-get-repo or impact-update-setup for one model on the workstation, as
+        the person, and reads its result line.
+    .OUTPUTS
+        @{ Ok; Reason; Message; Output = <all lines> }
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][ValidateSet('impact-get-repo', 'impact-update-setup')][string]$Command,
+        [Parameter(Mandatory)][string]$Model
+    )
+    $contact = Get-ImpactAdminContactText -SiteSettings $State.Metadata['SiteSettings']
+    $remoteCommand = '{0} {1} --github-name {2} 2>&1' -f $Command, (ConvertTo-PosixShellLiteral -Value $Model), (ConvertTo-PosixShellLiteral -Value $State.UserName)
+    Write-Log "Running on the workstation: $remoteCommand" 'Info'
+    $remoteHost = Get-RemoteHostString -State $State
+    $lines = @(& ssh -n -i $State.Paths.SshPrivate -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=30 $remoteHost $remoteCommand 2>&1 | ForEach-Object { "$_" })
+    Write-Log "$Command output: $((@($lines) | Select-Object -Last 15) -join ' | ')" 'Debug'
+    $result = ConvertFrom-ImpactResultLine -Lines $lines
+    if (-not $result) {
+        $tail = (@($lines) | Select-Object -Last 5) -join "`n"
+        return @{ Ok = $false; Reason = ''; Output = $lines; Message = "The workstation did not answer as expected (no result line from $Command). Check the connection and try again; if it happens again, please tell $contact.`n`n$tail" }
+    }
+    return @{
+        Ok      = ($result.Status -eq 'ok')
+        Reason  = $result.Reason
+        Output  = $lines
+        Message = (Get-ImpactWorkstationCommandMessage -Reason $result.Reason -Model $Model -Contact $contact)
+    }
+}
+
 function Show-ImpactMessage {
     <#
     .SYNOPSIS
@@ -7155,6 +7321,12 @@ Export-ModuleMember -Function @(
     'Get-ImpactImageBuildLabels'
     'Test-ImpactCommitTouchesFolder'
     'Get-ImpactRequiredSetupVersion'
+    'Get-ImpactRepoScanCommand'
+    'ConvertFrom-ImpactRepoScanOutput'
+    'Get-ImpactRepoListText'
+    'ConvertFrom-ImpactResultLine'
+    'Get-ImpactWorkstationCommandMessage'
+    'Invoke-ImpactWorkstationCommand'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'
