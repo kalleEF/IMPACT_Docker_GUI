@@ -389,7 +389,11 @@ sys_sshd_log_text() {
         return 0
     fi
     if command -v journalctl >/dev/null 2>&1; then
+        # By service, and by program name: after the login, pam_systemd moves the
+        # session's sshd process into the session scope of the user, so its later
+        # lines (for example a refused port forward) carry that scope, not the service.
         journalctl --no-pager -o cat -u ssh -u sshd --since '-10min' 2>/dev/null || true
+        journalctl --no-pager -o cat -t sshd -t sshd-session --since '-10min' 2>/dev/null || true
     fi
 }
 

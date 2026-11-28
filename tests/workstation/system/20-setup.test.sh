@@ -987,8 +987,12 @@ test_plain_run_writes_the_rules_again() {
     run_cmd sys_as_admin "$SETUP"
     assert_status 0
     assert_output_contains 'Write the SSH rules file'
-    impact_ssh_rules_content impact 8787 8792 >"$TEST_TMP/expected-rules"
-    assert_success cmp -s "$TEST_TMP/expected-rules" "$RULES"
+    # The rules follow the port range of the settings file as it is now.
+    impact_ssh_rules_content impact "$(conf_value PORT_MIN)" "$(conf_value PORT_MAX)" >"$TEST_TMP/expected-rules"
+    if ! cmp -s "$TEST_TMP/expected-rules" "$RULES"; then
+        diff -u "$TEST_TMP/expected-rules" "$RULES" >&2 || true
+        fail "the rules file differs from the rules for the settings file"
+    fi
     assert_eq 'publickey' "$(sys_ssh_offered_methods "$MEMBER")"
     run_cmd sys_ssh_password "$MEMBER" "$MEMBER_PASSWORD" id -un
     assert_status 255

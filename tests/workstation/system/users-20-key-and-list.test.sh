@@ -440,7 +440,9 @@ test_list_users_shows_the_people_and_changes_nothing() {
     assert_output_contains 'password:            locked'
     assert_output_contains "1. $(print_of k1)"
     assert_output_contains "repository folder:   /home/$ACC/Repositories"
-    assert_output_contains 'from 127.0.0.1 (terminal login)'
+    # The SSH server's log is preferred where the machine keeps one
+    # (/var/log/auth.log); otherwise lastlog records the terminal login above.
+    assert_matches "$RUN_OUTPUT" 'last login: +[^[:cntrl:]]* from 127\.0\.0\.1 \((SSH log|terminal login)\)' 'the last login names 127.0.0.1 and where it was read'
     assert_output_contains "zed: member of 'docker', not enrolled with impact-add-user"
     assert_output_contains 'Summary: 1 enrolled, 0 removed, 0 deleted'
 }

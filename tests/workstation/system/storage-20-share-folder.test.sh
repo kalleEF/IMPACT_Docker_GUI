@@ -420,7 +420,8 @@ test_repair_finds_entries_moved_in_with_old_rights() {
     # A copy with "cp -p" keeps the rights of the source; a plain "cp" gives
     # the new file at most the group rights of the source as well (here
     # none: the source has mode 600), whatever the default ACL says.
-    as_person alice "printf 'h\n' >\$HOME/home-file.txt && cp -p \$HOME/home-file.txt '$out/copied-with-rights.txt' && cp \$HOME/home-file.txt '$out/copied-plain.txt'" ||
+    # umask 077 gives the source mode 600 also where logins get umask 002.
+    as_person alice "umask 077 && printf 'h\n' >\$HOME/home-file.txt && cp -p \$HOME/home-file.txt '$out/copied-with-rights.txt' && cp \$HOME/home-file.txt '$out/copied-plain.txt'" ||
         fail "alice cannot copy from home"
     # "mv" on the same disk keeps the old owner, group and mode.
     as_person alice "mv '$PRIVATE/moved.txt' '$out/' && mv '$PRIVATE/moved-dir' '$out/' && chmod g-w '$out/alice.txt'" ||
