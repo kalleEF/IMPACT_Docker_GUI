@@ -99,7 +99,12 @@ Describe 'SSH tunnel with a real ssh program' -Tag Tunnel {
         }
         $script:first = $started
         $ready = InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ P = $p; I = $started.Process.Id } { param($P, $I) Wait-ImpactTunnelReady -PcPort $P -ProcessId $I -MaxSeconds 30 }
-        $log = if (Test-Path -LiteralPath $started.Record.LogFile) { Get-Content -Raw -LiteralPath $started.Record.LogFile } else { '' }
+        # The log is read only when something went wrong: on Windows a running ssh.exe
+        # holds its log file open, and reading it then fails (probe of package 0).
+        $log = ''
+        if ($ready -ne 'Ready') {
+            try { $log = Get-Content -Raw -LiteralPath $started.Record.LogFile -ErrorAction Stop } catch { $log = "(the log cannot be read: $($_.Exception.Message))" }
+        }
         $ready | Should -BeExactly 'Ready' -Because "the tunnel log says: $log"
         $identity = InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ I = $started.Process.Id } { param($I) Get-ImpactProcessIdentity -ProcessId $I }
         InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ R = $started.Record; D = $identity } { param($R, $D) Test-ImpactTunnelIsOurs -Record $R -Identity $D } | Should -BeTrue
