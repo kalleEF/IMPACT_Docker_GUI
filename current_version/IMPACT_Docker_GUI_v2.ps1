@@ -2043,10 +2043,49 @@ function Show-ContainerManager {
         # Build image name. ToLowerInvariant, not ToLower: with a Turkish regional format
         # ToLower() turns 'I' into a dotless i, which Docker rejects as an image name (B2-R4).
         $imageName = $State.SelectedRepo.ToLowerInvariant()
+        # REMOTE (spec 6.5): one image per person and model, '<repository>:<account>'.
+        if ($State.ContainerLocation -ne 'LOCAL') { $imageName = Get-ImpactRemoteImageName -State $State }
 
         # Check image exists unless rebuild
         $imageExists = $false
-        if (-not $rebuild) {
+        # REMOTE: the labels for a build (account, commit, content codes); empty in LOCAL.
+        $buildLabels = @()
+        if ($State.ContainerLocation -ne 'LOCAL') {
+            # The rebuild check of spec 6.5. The model file names the docker_setup version
+            # and the R package folder; the codes describe the person's repository copy now.
+            $modelInfo = Get-ImpactModelFileInfo -State $State -RepoPath $projectRoot
+            $State.Metadata['RPackageDir'] = $modelInfo.RPackageDir
+            $requiredSetup = Get-ImpactRequiredSetupVersion
+            if ($modelInfo.SetupVersion -lt $requiredSetup) {
+                $shownVersion = if ($modelInfo.Found) { "version $($modelInfo.SetupVersion)" } else { 'no docker_setup/impact_model.json' }
+                [System.Windows.Forms.MessageBox]::Show("The docker_setup folder of this repository is too old for the workstation ($shownVersion; IMPACT needs version $requiredSetup).`n`nUpdate docker_setup in the repository (for example with git pull from the model's main branch), then start again.", 'docker_setup too old', 'OK', 'Error') | Out-Null
+                return
+            }
+            $buildCodes = Get-ImpactRepoBuildCodes -State $State -RepoPath $projectRoot -RPackageDir $modelInfo.RPackageDir
+            $buildLabels = @(Get-ImpactImageBuildLabels -Account ([string]$State.RemoteUser) -Codes $buildCodes)
+            if (-not $rebuild) {
+                $imageInfo = Get-ImpactImageLabels -State $State -ImageName $imageName
+                if ($null -eq $imageInfo.Exists) {
+                    Write-Log "docker image inspect failed: $($imageInfo.Error)" 'Warn'
+                    [System.Windows.Forms.MessageBox]::Show("Docker on the workstation is not reachable, so IMPACT cannot check your image.`n`nCheck the network or VPN connection, then click Start again.",'Docker not reachable','OK','Error') | Out-Null
+                    return
+                }
+                $decision = Get-ImpactRebuildDecision -Image $imageInfo -Codes $buildCodes -RepoSetupVersion $modelInfo.SetupVersion
+                Write-Log "Rebuild check for $($imageName): $($decision.Action). $($decision.Reason)" 'Info'
+                switch ($decision.Action) {
+                    'UpToDate' { $imageExists = $true }
+                    'Offer' {
+                        $answer = Show-ImpactChoice -Title 'R package changed' -Choices @('Rebuild now (recommended)', 'Start anyway') -Text "$($decision.Reason)`n`nRebuild now: the image is built again (the unchanged parts are reused), and every later session starts without compiling the model.`nStart anyway: safe; the model compiles itself in the session when it is loaded, which takes some minutes each time."
+                        if (-not $answer) { return }
+                        if ($answer -eq 'Start anyway') { $imageExists = $true }
+                    }
+                    'Rebuild' {
+                        [System.Windows.Forms.MessageBox]::Show("$($decision.Reason)`n`nYour image is built again before the start. The unchanged parts are reused.", 'Image is rebuilt', 'OK', 'Information') | Out-Null
+                    }
+                    default { }
+                }
+            }
+        } elseif (-not $rebuild) {
             $imgCmd = (Get-DockerContextArgs -State $State) + @('images','--format','{{.Repository}}')
             # Check the exit code (B4-R3): when 'docker images' itself fails (Docker or the
             # connection to the workstation went away), that used to look like "image
@@ -2091,8 +2130,10 @@ function Show-ContainerManager {
             # user can follow the progress. One helper replaces four copies of the same code.
             # -NoCache $false lets a RETRY reuse the layers that the failed attempt built a few
             # minutes earlier, instead of starting from zero again (B4-R2).
+            # -LabelArgs (REMOTE, spec 6.5): '--label' arguments that record what the image
+            # was built from (Get-ImpactImageBuildLabels).
             function Invoke-StartImageBuild {
-                param([string]$Dockerfile, [string]$Tag, [string]$Context, [bool]$WithRepoArg, [bool]$NoCache = $true)
+                param([string]$Dockerfile, [string]$Tag, [string]$Context, [bool]$WithRepoArg, [bool]$NoCache = $true, [string[]]$LabelArgs = @())
                 try {
                     if ($State.ContainerLocation -eq 'LOCAL') {
                         # '--context local' (from Get-DockerContextArgs) builds on the SAME Docker
@@ -2116,7 +2157,9 @@ function Show-ContainerManager {
                     # (B4-R7). REPO_NAME used to be unquoted, so a name with a space was split by the shell.
                     $repoArg = if ($WithRepoArg) { "--build-arg $(ConvertTo-PosixShellLiteral -Value "REPO_NAME=$($State.SelectedRepo)") " } else { '' }
                     $cacheArg = if ($NoCache) { ' --no-cache' } else { '' }
-                    $cmd = "cd $(ConvertTo-PosixShellLiteral -Value $Context) && docker build $($repoArg)-f $(ConvertTo-PosixShellLiteral -Value $Dockerfile) -t $(ConvertTo-PosixShellLiteral -Value $Tag)$cacheArg ."
+                    $labelArg = (@($LabelArgs) | ForEach-Object { ConvertTo-PosixShellLiteral -Value $_ }) -join ' '
+                    if ($labelArg) { $labelArg += ' ' }
+                    $cmd = "cd $(ConvertTo-PosixShellLiteral -Value $Context) && docker build $($repoArg)$($labelArg)-f $(ConvertTo-PosixShellLiteral -Value $Dockerfile) -t $(ConvertTo-PosixShellLiteral -Value $Tag)$cacheArg ."
                     $sshArgs = @('-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=30','-o','BatchMode=yes','-o','PasswordAuthentication=no','-o','PubkeyAuthentication=yes','-o','IdentitiesOnly=yes','-i',$State.Paths.SshPrivate,(Get-RemoteHostString -State $State),$cmd)
                     $argString = ($sshArgs | ForEach-Object { ConvertTo-QuotedArgument $_ }) -join ' '
                     $p = Start-Process -FilePath 'ssh' -ArgumentList $argString -Wait -NoNewWindow -PassThru
@@ -2134,7 +2177,9 @@ function Show-ContainerManager {
             # below always switches it off again, also on the early 'return' paths.
             Set-ManagerBusy -Busy $true -Message 'Building the Docker image (30+ min). Progress: see the console window.'
             try {
-                $buildSucceeded = Invoke-StartImageBuild -Dockerfile $dockerfileMain -Tag $imageName -Context $dockerContext -WithRepoArg $true
+                # REMOTE (spec 6.5): a rebuild reuses the unchanged layers (no --no-cache).
+                $firstNoCache = ($State.ContainerLocation -eq 'LOCAL')
+                $buildSucceeded = Invoke-StartImageBuild -Dockerfile $dockerfileMain -Tag $imageName -Context $dockerContext -WithRepoArg $true -NoCache $firstNoCache -LabelArgs $buildLabels
 
                 if (-not $buildSucceeded -and $State.ContainerLocation -like 'REMOTE@*') {
                     # REMOTE build failed: try an automatic docker login from the repo .env and
@@ -2149,7 +2194,7 @@ function Show-ContainerManager {
                             # While already busy this only updates the status text.
                             Set-ManagerBusy -Busy $true -Message 'Retrying the image build after docker login. Progress: see the console window.'
                             # Reuse the layers the first attempt already built (B4-R2).
-                            $buildSucceeded = Invoke-StartImageBuild -Dockerfile $dockerfileMain -Tag $imageName -Context $dockerContext -WithRepoArg $true -NoCache $false
+                            $buildSucceeded = Invoke-StartImageBuild -Dockerfile $dockerfileMain -Tag $imageName -Context $dockerContext -WithRepoArg $true -NoCache $false -LabelArgs $buildLabels
                             if ($buildSucceeded) { Write-Log 'Remote build succeeded after login; continuing.' 'Info' }
                         } else {
                             Write-Log 'Automatic remote docker login from .env did not provide credentials or failed.' 'Debug'
@@ -2221,7 +2266,7 @@ function Show-ContainerManager {
                     # Retry main build after prerequisite. The cache is allowed here (B4-R2):
                     # layers based on the new prerequisite image are rebuilt anyway, the rest is reused.
                     Set-ManagerBusy -Busy $true -Message 'Fallback: building the main image again. Progress: see the console window.'
-                    $buildSucceeded = Invoke-StartImageBuild -Dockerfile $dockerfileMain -Tag $imageName -Context $dockerContext -WithRepoArg $true -NoCache $false
+                    $buildSucceeded = Invoke-StartImageBuild -Dockerfile $dockerfileMain -Tag $imageName -Context $dockerContext -WithRepoArg $true -NoCache $false -LabelArgs $buildLabels
                 }
 
                 $elapsed = (Get-Date) - $buildStart
@@ -2787,6 +2832,17 @@ function Show-ContainerManager {
                     Where-Object { $_ -and $_.PSObject.Properties['Success'] } | Select-Object -Last 1
             } finally {
                 Set-ManagerBusy -Busy $false
+            }
+        }
+
+        # REMOTE (spec 6.5, note at Stop): a commit that changed the R package means that
+        # the next Start offers a rebuild. The decision itself is taken at Start.
+        if ($gitResult -and $gitResult.Outcome -in @('Committed', 'Pushed') -and $State.Metadata.ActiveIsRemote) {
+            # A session resumed from an earlier window has not read the model file yet.
+            $rpkgDir = $State.Metadata['RPackageDir']
+            if (-not $rpkgDir) { $rpkgDir = (Get-ImpactModelFileInfo -State $State -RepoPath $State.Metadata.ActiveRepoPath).RPackageDir }
+            if (Test-ImpactCommitTouchesFolder -State $State -RepoPath $State.Metadata.ActiveRepoPath -Folder $rpkgDir) {
+                [System.Windows.Forms.MessageBox]::Show('Your commit changed the R package of the model. The next Start offers to rebuild your image (recommended), so that later sessions start without compiling the model.', 'R package changed', 'OK', 'Information') | Out-Null
             }
         }
 

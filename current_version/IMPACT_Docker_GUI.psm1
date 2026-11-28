@@ -5649,6 +5649,247 @@ function Invoke-ImpactStorageRoutine {
     return @{ Continue = $false }
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  Images in REMOTE and the rebuild check at Start (spec 6.5)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# The docker_setup version this GUI needs in REMOTE (the setup_version of
+# docker_setup/impact_model.json, spec 8.4). LOCAL works with older versions too.
+$script:ImpactRequiredSetupVersion = 2
+
+function Get-ImpactRequiredSetupVersion {
+    <#
+    .SYNOPSIS
+        The docker_setup version this GUI needs in REMOTE (for the launcher script, which
+        cannot read the module's own variables).
+    #>
+    return $script:ImpactRequiredSetupVersion
+}
+
+function ConvertTo-ImpactImageTag {
+    <#
+    .SYNOPSIS
+        The workstation account as a Docker image tag: lower case, characters Docker does
+        not allow in a tag become '_', at most 128 characters, never starting with '.' or
+        '-'.
+    #>
+    param([Parameter(Mandatory)][string]$Account)
+    $tag = ($Account.ToLowerInvariant() -replace '[^a-z0-9_.-]', '_')
+    if ($tag -match '^[.-]') { $tag = "_$tag" }
+    if ($tag.Length -gt 128) { $tag = $tag.Substring(0, 128) }
+    return $tag
+}
+
+function Get-ImpactRemoteImageName {
+    <#
+    .SYNOPSIS
+        The name of the person's own image of this model in REMOTE: '<repository>:<account>'
+        (spec 6.5), for example 'impactncd_germany:alice'. LOCAL keeps '<repository>'.
+    #>
+    param([Parameter(Mandatory)][pscustomobject]$State)
+    return '{0}:{1}' -f $State.SelectedRepo.ToLowerInvariant(), (ConvertTo-ImpactImageTag -Account ([string]$State.RemoteUser))
+}
+
+function ConvertFrom-ImpactModelFileText {
+    <#
+    .SYNOPSIS
+        Reads the values of docker_setup/impact_model.json that the rebuild check needs.
+    .OUTPUTS
+        @{ Found; SetupVersion = <int, 0 when missing>; RPackageDir = <relative folder> }
+        RPackageDir is 'Rpackage' when the file does not name a usable folder: a relative
+        path of plain folder names, without '..' and without a leading '/' or '-'.
+    #>
+    param([string]$Text)
+    $result = @{ Found = $false; SetupVersion = 0; RPackageDir = 'Rpackage' }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $result }
+    try { $json = $Text | ConvertFrom-Json -ErrorAction Stop } catch { return $result }
+    $result.Found = $true
+    # Through PSObject.Properties, because a missing key would stop the module (StrictMode).
+    $properties = $json.PSObject.Properties
+    $versionText = if ($properties['setup_version']) { [string]$properties['setup_version'].Value } else { '' }
+    $version = 0
+    if ([int]::TryParse($versionText, [ref]$version) -and $version -ge 0) { $result.SetupVersion = $version }
+    $dir = if ($properties['rpackage_dir']) { [string]$properties['rpackage_dir'].Value } else { '' }
+    if ($dir -match '^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$' -and $dir -notmatch '(^|/)\.\.(/|$)') {
+        $result.RPackageDir = $dir
+    }
+    return $result
+}
+
+function Get-ImpactModelFileInfo {
+    <#
+    .SYNOPSIS
+        Reads docker_setup/impact_model.json of the repository copy on the workstation
+        (one SSH call) and returns ConvertFrom-ImpactModelFileText's result.
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][string]$RepoPath
+    )
+    $target = ConvertTo-PosixShellLiteral -Value "$RepoPath/docker_setup/impact_model.json"
+    $text = (@(Invoke-ImpactRemoteText -State $State -Command "cat $target 2>/dev/null") -join "`n")
+    return (ConvertFrom-ImpactModelFileText -Text $text)
+}
+
+function Get-ImpactBuildCodeCommand {
+    <#
+    .SYNOPSIS
+        The shell command that prints the commit and the two content codes of a repository
+        copy on the workstation (spec 6.5).
+    .DESCRIPTION
+        A content code is the first 16 hexadecimal digits of a SHA-256 over the list
+        "SHA-256 of the file, file name" of every file in the folder that git tracks or would
+        track (tracked files and new files that .gitignore does not exclude), in a fixed
+        order. It therefore changes with every edit, also before a commit ("uncommitted
+        changes count as changed"), with new and with deleted files. Compiled files (*.o,
+        *.so, *.dll) are left out, because the model compiles itself in a session.
+        Output lines: COMMIT=<sha>, SETUP_CODE=<code>, RPACKAGE_CODE=<code>.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoPath,
+        [Parameter(Mandatory)][string]$RPackageDir
+    )
+    $repo = ConvertTo-PosixShellLiteral -Value $RepoPath
+    $pkg = ConvertTo-PosixShellLiteral -Value $RPackageDir
+    $code = "git ls-files -z -c -o --exclude-standard -- `"`$1`" ':!*.o' ':!*.so' ':!*.dll' | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>/dev/null | sha256sum | cut -c1-16"
+    return "cd $repo || exit 3; impact_code() { $code; }; echo `"COMMIT=`$(git rev-parse HEAD 2>/dev/null)`"; echo `"SETUP_CODE=`$(impact_code docker_setup)`"; echo `"RPACKAGE_CODE=`$(impact_code $pkg)`""
+}
+
+function ConvertFrom-ImpactBuildCodeOutput {
+    <#
+    .SYNOPSIS
+        Reads the output of Get-ImpactBuildCodeCommand.
+    .OUTPUTS
+        @{ Ok; Commit; SetupCode; RPackageCode }. Ok is $true when both codes are 16
+        hexadecimal digits.
+    #>
+    param([string[]]$Lines = @())
+    $result = @{ Ok = $false; Commit = ''; SetupCode = ''; RPackageCode = '' }
+    foreach ($line in $Lines) {
+        $text = ([string]$line).Trim()
+        if ($text -cmatch '^COMMIT=([0-9a-f]{40,64})$') { $result.Commit = $Matches[1] }
+        elseif ($text -cmatch '^SETUP_CODE=([0-9a-f]{16})$') { $result.SetupCode = $Matches[1] }
+        elseif ($text -cmatch '^RPACKAGE_CODE=([0-9a-f]{16})$') { $result.RPackageCode = $Matches[1] }
+    }
+    $result.Ok = [bool]($result.SetupCode -and $result.RPackageCode)
+    return $result
+}
+
+function Get-ImpactRepoBuildCodes {
+    <#
+    .SYNOPSIS
+        The commit and the two content codes of the person's repository copy on the
+        workstation (one SSH call; see Get-ImpactBuildCodeCommand).
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][string]$RepoPath,
+        [Parameter(Mandatory)][string]$RPackageDir
+    )
+    $lines = @(Invoke-ImpactRemoteText -State $State -Command (Get-ImpactBuildCodeCommand -RepoPath $RepoPath -RPackageDir $RPackageDir))
+    $codes = ConvertFrom-ImpactBuildCodeOutput -Lines $lines
+    if (-not $codes.Ok) { Write-Log "The content codes of $RepoPath could not be computed; output: $($lines -join ' | ')" 'Warn' }
+    return $codes
+}
+
+function Get-ImpactImageLabels {
+    <#
+    .SYNOPSIS
+        Does the image exist, and which labels does it carry?
+    .OUTPUTS
+        @{ Exists = $true|$false|$null; Labels = <hashtable>; Error = <text> }.
+        Exists is $null when Docker could not be asked.
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][string]$ImageName
+    )
+    $result = @{ Exists = $null; Labels = @{}; Error = '' }
+    $ctx = @(Get-DockerContextArgs -State $State)
+    $out = @(& docker @ctx image inspect --format '{{json .Config.Labels}}' $ImageName 2>&1)
+    $text = ($out | ForEach-Object { "$_" }) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        if ($text -match '(?i)no such image') { $result.Exists = $false } else { $result.Error = $text }
+        return $result
+    }
+    $result.Exists = $true
+    try {
+        $labels = $text | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($labels -is [hashtable]) { $result.Labels = $labels }
+    } catch { }
+    return $result
+}
+
+function Get-ImpactRebuildDecision {
+    <#
+    .SYNOPSIS
+        The rebuild check of spec 6.5: compares the labels of the person's image with the
+        repository copy. Pure logic.
+    .OUTPUTS
+        @{ Action; Reason }. Action is one of:
+          Build     the image does not exist yet;
+          Rebuild   docker_setup changed, the setup version differs, or the image records
+                    no codes (built by an older GUI): rebuilt before the start;
+          Offer     the R package folder changed: "Rebuild now" or "Start anyway";
+          UpToDate  nothing changed (or the codes could not be computed: then nothing is
+                    forced, as before version 2.1).
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Image,
+        [Parameter(Mandatory)][hashtable]$Codes,
+        [int]$RepoSetupVersion
+    )
+    if (-not $Image.Exists) { return @{ Action = 'Build'; Reason = 'Your image of this model does not exist yet.' } }
+    $labels = $Image.Labels
+    $imageVersion = 0
+    [void][int]::TryParse([string]$labels['impact.setup_version'], [ref]$imageVersion)
+    if ($imageVersion -ne $RepoSetupVersion) {
+        return @{ Action = 'Rebuild'; Reason = "The image was built from docker_setup version $imageVersion, the repository has version $RepoSetupVersion." }
+    }
+    if (-not $Codes.Ok) { return @{ Action = 'UpToDate'; Reason = 'The repository could not be compared with the image.' } }
+    if (-not $labels['impact.docker_setup_code'] -or [string]$labels['impact.docker_setup_code'] -cne $Codes.SetupCode) {
+        return @{ Action = 'Rebuild'; Reason = 'docker_setup changed since the image was built.' }
+    }
+    if ([string]$labels['impact.rpackage_code'] -cne $Codes.RPackageCode) {
+        return @{ Action = 'Offer'; Reason = 'The R package of the model changed since your image was built.' }
+    }
+    return @{ Action = 'UpToDate'; Reason = '' }
+}
+
+function Get-ImpactImageBuildLabels {
+    <#
+    .SYNOPSIS
+        The '--label' arguments for the build of a REMOTE image: account, commit and the two
+        content codes (spec 6.5). The setup version comes from the Dockerfile itself.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Account,
+        [Parameter(Mandatory)][hashtable]$Codes
+    )
+    $labelArgs = @('--label', "impact.account=$Account")
+    if ($Codes.Commit) { $labelArgs += @('--label', "impact.commit=$($Codes.Commit)") }
+    if ($Codes.Ok) {
+        $labelArgs += @('--label', "impact.docker_setup_code=$($Codes.SetupCode)",
+                        '--label', "impact.rpackage_code=$($Codes.RPackageCode)")
+    }
+    return $labelArgs
+}
+
+function Test-ImpactCommitTouchesFolder {
+    <#
+    .SYNOPSIS
+        Did the last commit of the repository copy on the workstation change files in this
+        folder? Used for the note at Stop (spec 6.5). $false when it cannot be found out.
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][string]$RepoPath,
+        [Parameter(Mandatory)][string]$Folder
+    )
+    $command = 'git -C {0} diff-tree --no-commit-id --name-only -r HEAD -- {1} 2>/dev/null' -f (ConvertTo-PosixShellLiteral -Value $RepoPath), (ConvertTo-PosixShellLiteral -Value $Folder)
+    return [bool](@(Invoke-ImpactRemoteText -State $State -Command $command | Where-Object { "$_".Trim() }).Count -gt 0)
+}
+
 function Show-ImpactMessage {
     <#
     .SYNOPSIS
@@ -6902,6 +7143,18 @@ Export-ModuleMember -Function @(
     'Get-ImpactCustomParamsProblem'
     'Get-ImpactOldVolumeNames'
     'Select-ImpactLeftoverTarget'
+    'ConvertTo-ImpactImageTag'
+    'Get-ImpactRemoteImageName'
+    'ConvertFrom-ImpactModelFileText'
+    'Get-ImpactModelFileInfo'
+    'Get-ImpactBuildCodeCommand'
+    'ConvertFrom-ImpactBuildCodeOutput'
+    'Get-ImpactRepoBuildCodes'
+    'Get-ImpactImageLabels'
+    'Get-ImpactRebuildDecision'
+    'Get-ImpactImageBuildLabels'
+    'Test-ImpactCommitTouchesFolder'
+    'Get-ImpactRequiredSetupVersion'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'

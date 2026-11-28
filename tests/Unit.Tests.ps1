@@ -3930,7 +3930,9 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             # the comment at this line in the launcher).
             hostPort     = @('$hostPort = if ($portOverride) { $portOverride } else { ''8787'' }')
             # The image name is the repository name in lower case.
-            imageName    = @('$imageName = $State.SelectedRepo.ToLowerInvariant()')
+            # The second line runs in REMOTE only (inside 'if ... -ne ''LOCAL''') and gives
+            # '<repository>:<account>' (spec 6.5); LOCAL keeps the first line's name.
+            imageName    = @('$imageName = $State.SelectedRepo.ToLowerInvariant()', '$imageName = Get-ImpactRemoteImageName -State $State')
             # The repository folder, and the two folders named in the YAML file.
             projectRoot  = @('$projectRoot = if ($State.ContainerLocation -eq ''LOCAL'') { $State.Paths.LocalRepo } else { $State.Paths.RemoteRepo }')
             outputDir    = @('$outputDir = Get-YamlPathValue -State $State -YamlPath $simDesign -Key ''output_dir'' -BaseDir $baseDirForYaml')
@@ -5230,5 +5232,123 @@ Describe 'REMOTE: Custom Params allowed list and no volumes (spec 7.6)' -Tag Uni
                 Remove-Variable -Name ImpactTestDockerCalls -Scope Global -ErrorAction SilentlyContinue
             }
         }
+    }
+}
+
+Describe 'REMOTE images and the rebuild check (spec 6.5)' -Tag Unit {
+    It 'Names the image <repository>:<account>' {
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+        $state.SelectedRepo = 'IMPACTncd_Germany'
+        $state.RemoteUser = 'alice'
+        Get-ImpactRemoteImageName -State $state | Should -Be 'impactncd_germany:alice'
+        ConvertTo-ImpactImageTag -Account 'Bob Smith' | Should -Be 'bob_smith'
+        ConvertTo-ImpactImageTag -Account '-x' | Should -Be '_-x'
+    }
+    It 'Reads the model file and refuses unusable R package folders' {
+        $info = ConvertFrom-ImpactModelFileText -Text '{"setup_version": 2, "short_name": "base", "rpackage_dir": "Rpackage/pkg"}'
+        $info.Found | Should -BeTrue
+        $info.SetupVersion | Should -Be 2
+        $info.RPackageDir | Should -Be 'Rpackage/pkg'
+        (ConvertFrom-ImpactModelFileText -Text '{"rpackage_dir": "../other"}').RPackageDir | Should -Be 'Rpackage'
+        (ConvertFrom-ImpactModelFileText -Text '{"rpackage_dir": "/srv/x"}').RPackageDir | Should -Be 'Rpackage'
+        (ConvertFrom-ImpactModelFileText -Text '{"short_name": "x"}').SetupVersion | Should -Be 0
+        (ConvertFrom-ImpactModelFileText -Text 'not json').Found | Should -BeFalse
+        (ConvertFrom-ImpactModelFileText -Text '').Found | Should -BeFalse
+    }
+    It 'Reads the output of the code command' {
+        $codes = ConvertFrom-ImpactBuildCodeOutput -Lines @("COMMIT=$('a' * 40)", 'SETUP_CODE=0123456789abcdef', 'RPACKAGE_CODE=fedcba9876543210')
+        $codes.Ok | Should -BeTrue
+        $codes.Commit | Should -Be ('a' * 40)
+        (ConvertFrom-ImpactBuildCodeOutput -Lines @('SETUP_CODE=0123456789abcdef', 'RPACKAGE_CODE=')).Ok | Should -BeFalse
+        (ConvertFrom-ImpactBuildCodeOutput -Lines @()).Ok | Should -BeFalse
+    }
+    It 'Quotes the repository path and the R package folder for the shell' {
+        $command = Get-ImpactBuildCodeCommand -RepoPath "/home/al ice/Repositories/R's" -RPackageDir 'Rpackage'
+        $command | Should -Match ([regex]::Escape("cd '/home/al ice/Repositories/R'\''s'"))
+        $command | Should -Match ([regex]::Escape("impact_code 'Rpackage'"))
+    }
+    It 'Gives codes that follow edits, new and deleted files, and ignore ignored and compiled files' -Skip:($IsWindows -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
+        $repo = Join-Path ([System.IO.Path]::GetTempPath()) "impact code test $([guid]::NewGuid().ToString('N').Substring(0,6))"
+        $savedGlobal = $env:GIT_CONFIG_GLOBAL
+        try {
+            # An empty git configuration, so settings of the machine (signing) do not matter.
+            $env:GIT_CONFIG_GLOBAL = Join-Path $repo '.no-global-config'
+            New-Item -ItemType Directory -Path (Join-Path $repo 'docker_setup'), (Join-Path $repo 'Rpackage/R') -Force | Out-Null
+            Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Value ''
+            Set-Content -LiteralPath (Join-Path $repo '.gitignore') -Value "*.log`n.no-global-config"
+            Set-Content -LiteralPath (Join-Path $repo 'docker_setup/Dockerfile') -Value 'FROM x'
+            Set-Content -LiteralPath (Join-Path $repo 'Rpackage/R/a.R') -Value 'f <- 1'
+            & git -C $repo init -q
+            & git -C $repo add -A
+            & git -C $repo -c user.email=t@example.org -c user.name=t commit -q -m init
+            $command = Get-ImpactBuildCodeCommand -RepoPath $repo -RPackageDir 'Rpackage'
+            $codesOf = { ConvertFrom-ImpactBuildCodeOutput -Lines @(& bash -c $command) }
+            $first = & $codesOf
+            $first.Ok | Should -BeTrue
+            $first.Commit | Should -Match '^[0-9a-f]{40}$'
+            Set-Content -LiteralPath (Join-Path $repo 'Rpackage/R/run.log') -Value 'x'
+            Set-Content -LiteralPath (Join-Path $repo 'Rpackage/R/a.o') -Value 'x'
+            (& $codesOf).RPackageCode | Should -Be $first.RPackageCode
+            Set-Content -LiteralPath (Join-Path $repo 'Rpackage/R/a.R') -Value 'f <- 2'
+            $edited = & $codesOf
+            $edited.RPackageCode | Should -Not -Be $first.RPackageCode
+            $edited.SetupCode | Should -Be $first.SetupCode
+            Set-Content -LiteralPath (Join-Path $repo 'Rpackage/R/a.R') -Value 'f <- 1'
+            Set-Content -LiteralPath (Join-Path $repo 'Rpackage/R/b.R') -Value 'g <- 1'
+            (& $codesOf).RPackageCode | Should -Not -Be $first.RPackageCode
+            Set-Content -LiteralPath (Join-Path $repo 'docker_setup/Dockerfile') -Value 'FROM y'
+            (& $codesOf).SetupCode | Should -Not -Be $first.SetupCode
+        } finally {
+            $env:GIT_CONFIG_GLOBAL = $savedGlobal
+            Remove-Item -LiteralPath $repo -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Context 'Decision' {
+        BeforeAll {
+            $script:codes = @{ Ok = $true; Commit = ('a' * 40); SetupCode = '0123456789abcdef'; RPackageCode = 'fedcba9876543210' }
+            $script:labels = @{ 'impact.setup_version' = '2'; 'impact.docker_setup_code' = '0123456789abcdef'; 'impact.rpackage_code' = 'fedcba9876543210' }
+        }
+        It 'Builds a missing image' {
+            (Get-ImpactRebuildDecision -Image @{ Exists = $false; Labels = @{} } -Codes $script:codes -RepoSetupVersion 2).Action | Should -Be 'Build'
+        }
+        It 'Starts an image that matches the repository' {
+            (Get-ImpactRebuildDecision -Image @{ Exists = $true; Labels = $script:labels.Clone() } -Codes $script:codes -RepoSetupVersion 2).Action | Should -Be 'UpToDate'
+        }
+        It 'Rebuilds when the setup version differs' {
+            $decision = Get-ImpactRebuildDecision -Image @{ Exists = $true; Labels = $script:labels.Clone() } -Codes $script:codes -RepoSetupVersion 3
+            $decision.Action | Should -Be 'Rebuild'
+            $decision.Reason | Should -Match 'version 2.*version 3'
+        }
+        It 'Rebuilds when docker_setup changed or the image records no codes' {
+            $changed = $script:labels.Clone(); $changed['impact.docker_setup_code'] = '1111111111111111'
+            (Get-ImpactRebuildDecision -Image @{ Exists = $true; Labels = $changed } -Codes $script:codes -RepoSetupVersion 2).Action | Should -Be 'Rebuild'
+            (Get-ImpactRebuildDecision -Image @{ Exists = $true; Labels = @{ 'impact.setup_version' = '2' } } -Codes $script:codes -RepoSetupVersion 2).Action | Should -Be 'Rebuild'
+        }
+        It 'Offers a rebuild when only the R package changed' {
+            $changed = $script:labels.Clone(); $changed['impact.rpackage_code'] = '2222222222222222'
+            (Get-ImpactRebuildDecision -Image @{ Exists = $true; Labels = $changed } -Codes $script:codes -RepoSetupVersion 2).Action | Should -Be 'Offer'
+        }
+        It 'Forces nothing when the repository could not be compared' {
+            (Get-ImpactRebuildDecision -Image @{ Exists = $true; Labels = @{ 'impact.setup_version' = '2' } } -Codes @{ Ok = $false } -RepoSetupVersion 2).Action | Should -Be 'UpToDate'
+        }
+    }
+    It 'Labels a REMOTE build with the account, the commit and both codes' {
+        $labelArgs = Get-ImpactImageBuildLabels -Account 'alice' -Codes @{ Ok = $true; Commit = ('b' * 40); SetupCode = '0123456789abcdef'; RPackageCode = 'fedcba9876543210' }
+        ($labelArgs -join ' ') | Should -Be "--label impact.account=alice --label impact.commit=$('b' * 40) --label impact.docker_setup_code=0123456789abcdef --label impact.rpackage_code=fedcba9876543210"
+        (Get-ImpactImageBuildLabels -Account 'alice' -Codes @{ Ok = $false; Commit = '' }) -join ' ' | Should -Be '--label impact.account=alice'
+    }
+    It 'Reads the labels of an image, a missing image and an unreachable Docker' {
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+        Mock docker { $global:LASTEXITCODE = 0; '{"impact.setup_version":"2","impact.rpackage_code":"fedcba9876543210"}' } -ModuleName 'IMPACT_Docker_GUI'
+        $found = Get-ImpactImageLabels -State $state -ImageName 'r:alice'
+        $found.Exists | Should -BeTrue
+        $found.Labels['impact.rpackage_code'] | Should -Be 'fedcba9876543210'
+        Mock docker { $global:LASTEXITCODE = 1; 'Error: No such image: r:alice' } -ModuleName 'IMPACT_Docker_GUI'
+        (Get-ImpactImageLabels -State $state -ImageName 'r:alice').Exists | Should -BeFalse
+        Mock docker { $global:LASTEXITCODE = 1; 'error during connect: ssh: connect to host' } -ModuleName 'IMPACT_Docker_GUI'
+        (Get-ImpactImageLabels -State $state -ImageName 'r:alice').Exists | Should -BeNullOrEmpty
+    }
+    It 'Needs docker_setup version 2 in REMOTE' {
+        Get-ImpactRequiredSetupVersion | Should -Be 2
     }
 }
