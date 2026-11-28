@@ -3854,6 +3854,7 @@ Describe 'Start button uses Build-DockerRunCommand (guard for the stored referen
             SshKeyPath   = '$sshKeyPath'
             ContainerUid = '$containerUid'
             ContainerGid = '$containerGid'
+            StorageFolders = '$storageFolders'
         }
 
         $script:guardCalls.Count | Should -BeGreaterThan 0 -Because $script:guardReason
@@ -4854,5 +4855,57 @@ Describe 'REMOTE sessions through the tunnel: ports, publishing and records (spe
             Get-ImpactTunnelFailureMessage -Kind 'NotConnected' -Address '192.0.2.10' -Contact 'x' | Should -Match 'VPN'
             Get-ImpactTunnelFailureMessage -Kind 'HostKeyChanged' -Address '192.0.2.10' -Contact 'x' | Should -Match 'ssh-keygen -R 192\.0\.2\.10'
         }
+    }
+}
+
+Describe 'Storage path routine of REMOTE (spec 6.4)' -Tag Unit {
+    It 'Reads model.conf and checks its storage roots against SHARED_ROOTS' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $good = [System.Text.Encoding]::UTF8.GetBytes("MODEL_CONF_VERSION=1`nREPO_URL=git@github.com:o/r.git`nSTORAGE_NAME=GLP1`nSTORAGE_ROOTS=/srv/disk_a/shared,/srv/disk_b/shared`n")
+            $r = ConvertFrom-ImpactModelConf -Bytes $good -SharedRoots '/srv/disk_a/shared,/srv/disk_b/shared'
+            $r.Ok | Should -BeTrue
+            $r.StorageName | Should -BeExactly 'GLP1'
+            $r.StorageRoots | Should -Be @('/srv/disk_a/shared', '/srv/disk_b/shared')
+            (ConvertFrom-ImpactModelConf -Bytes $good -SharedRoots '/srv/disk_a/shared').Ok | Should -BeFalse
+        }
+    }
+
+    It 'Accepts the model folders and folders inside them, on any allowed root, and refuses others' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $roots = @('/srv/disk_a/shared', '/srv/disk_b/shared')
+            (Test-ImpactStoragePaths -OutputDir '/srv/disk_a/shared/GLP1/outputs' -SynthpopDir '/srv/disk_b/shared/GLP1/inputs/synthpop' -StorageName 'GLP1' -StorageRoots $roots).Ok | Should -BeTrue
+            (Test-ImpactStoragePaths -OutputDir '/srv/disk_a/shared/GLP1/outputs/run_2026' -SynthpopDir '/srv/disk_a/shared/GLP1/inputs/synthpop/' -StorageName 'GLP1' -StorageRoots $roots).Ok | Should -BeTrue
+            $home = Test-ImpactStoragePaths -OutputDir '/home/alice/Repositories/GLP1/outputs' -SynthpopDir '/srv/disk_a/shared/GLP1/inputs/synthpop' -StorageName 'GLP1' -StorageRoots $roots
+            $home.Ok | Should -BeFalse
+            $home.OutputOk | Should -BeFalse
+            $home.SynthpopOk | Should -BeTrue
+            (Test-ImpactStoragePaths -OutputDir '/srv/disk_a/shared/Meat/outputs' -SynthpopDir '/srv/disk_a/shared/GLP1/inputs/synthpop' -StorageName 'GLP1' -StorageRoots $roots).Ok | Should -BeFalse
+            (Test-ImpactStoragePaths -OutputDir '/srv/disk_a/shared/GLP1/outputs/../../Meat/outputs' -SynthpopDir '/srv/disk_a/shared/GLP1/inputs/synthpop' -StorageName 'GLP1' -StorageRoots $roots).Ok | Should -BeFalse
+        }
+    }
+
+    It 'Changes only the two lines of sim_design.yaml and keeps the rest' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $text = "# my settings`nanalysis_name: run1`noutput_dir: /home/alice/out  # old`n  synthpop_dir: ./inputs/synthpop`niterations: 10`n"
+            $new = Set-ImpactSimDesignPathLines -Text $text -OutputDir '/srv/disk_a/shared/GLP1/outputs' -SynthpopDir '/srv/disk_a/shared/GLP1/inputs/synthpop'
+            $new | Should -BeExactly "# my settings`nanalysis_name: run1`noutput_dir: /srv/disk_a/shared/GLP1/outputs`n  synthpop_dir: /srv/disk_a/shared/GLP1/inputs/synthpop`niterations: 10`n"
+        }
+    }
+
+    It 'Reads the free space of df -P -B1G' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            ConvertFrom-ImpactDfOutput -Lines @('Filesystem 1G-blocks Used Available Capacity Mounted on', '/dev/sdb1 7300G 5100G 1830G 74% /srv/disk_a') | Should -Be 1830
+            ConvertFrom-ImpactDfOutput -Lines @('nothing') | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'Mounts the storage folders under the same path in REMOTE only' {
+        $remote = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.10'
+        $a = Build-DockerRunCommand -State $remote -Port '8789' -ContainerUid '1003' -ContainerGid '1004' -ImageName 'img' -ProjectRoot '/home/alice/Repositories/GLP1' `
+            -OutputDir '/srv/disk_a/shared/GLP1/outputs' -SynthpopDir '/srv/disk_a/shared/GLP1/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/id_ed25519_alice' -StorageFolders @('/srv/disk_a/shared/GLP1')
+        $a | Should -Contain 'type=bind,source=/srv/disk_a/shared/GLP1,target=/srv/disk_a/shared/GLP1'
+        $local = New-TestSessionState -Location 'LOCAL'
+        $b = Build-DockerRunCommand -State $local -Port '8787' -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k' -StorageFolders @('/srv/x')
+        ($b -join ' ') | Should -Not -Match 'source=/srv/x'
     }
 }

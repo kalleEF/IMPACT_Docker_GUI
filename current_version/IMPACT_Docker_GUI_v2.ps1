@@ -1804,6 +1804,16 @@ function Show-ContainerManager {
         $outputDir = Get-YamlPathValue -State $State -YamlPath $simDesign -Key 'output_dir' -BaseDir $baseDirForYaml
         $synthDir  = Get-YamlPathValue -State $State -YamlPath $simDesign -Key 'synthpop_dir' -BaseDir $baseDirForYaml
 
+        # REMOTE with the site settings of version 2.1: the storage path routine (spec 6.4).
+        # Both folders must be the model's storage folders; otherwise Start is refused and
+        # the right paths are offered. The model's storage folders are mounted as well.
+        $storageFolders = @()
+        if ($State.ContainerLocation -ne 'LOCAL' -and $State.Metadata['SiteSettings']) {
+            $storageCheck = Invoke-ImpactStorageRoutine -State $State -SimDesign $simDesign -OutputDir $outputDir -SynthpopDir $synthDir
+            if (-not $storageCheck.Continue) { return }
+            $storageFolders = @($storageCheck.StorageFolders)
+        }
+
         # Checks one folder from the YAML and, when something is wrong, explains exactly what
         # (instead of one generic "check your YAML" message). If the folder is simply missing,
         # which is normal for a fresh copy of the repository, it offers to create it.
@@ -2355,6 +2365,7 @@ function Show-ContainerManager {
             SshKeyPath   = $sshKeyPath      # the key file chosen above; github.com's host key is written inside the container further down
             ContainerUid = $containerUid    # '1000', or the id of the workstation user (found above)
             ContainerGid = $containerGid    # same for the group id
+            StorageFolders = $storageFolders # REMOTE: the model's storage folders, mounted under the same path (spec 6.4)
         }
         # @( ... ) keeps the result a list in every case.
         $dockerArgs = @(Build-DockerRunCommand @startInputs)

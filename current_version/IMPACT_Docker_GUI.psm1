@@ -4940,6 +4940,217 @@ function Stop-ImpactSessionTunnel {
     $State.Metadata['TunnelPcPort'] = $null
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  The storage path routine at Start in REMOTE (spec 6.4)
+# ══════════════════════════════════════════════════════════════════════════════
+
+function ConvertFrom-ImpactModelConf {
+    <#
+    .SYNOPSIS
+        Reads the model file of the workstation, MODEL_DIR/<model>/model.conf, from its
+        bytes (line rules of the site settings, value rules of impact_model_check_value
+        for STORAGE_NAME and STORAGE_ROOTS). Returns a hashtable: Ok, StorageName,
+        StorageRoots (a list), Errors.
+    .PARAMETER SharedRoots
+        SHARED_ROOTS of the site settings: every storage root of the model must be one.
+    #>
+    param([AllowEmptyCollection()][byte[]]$Bytes = @(), [string]$SharedRoots)
+    $parsed = ConvertFrom-ImpactKeyValueBytes -Bytes $Bytes
+    $errors = [System.Collections.Generic.List[string]]::new()
+    foreach ($e in $parsed.Errors) { $errors.Add($e) }
+    $v = $parsed.Values
+    if ($errors.Count -eq 0) {
+        if (-not [string]::Equals([string]$v['MODEL_CONF_VERSION'], '1', [System.StringComparison]::Ordinal)) { $errors.Add('MODEL_CONF_VERSION must be 1.') }
+        if ([string]$v['STORAGE_NAME'] -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}\z') { $errors.Add('STORAGE_NAME is missing or no valid folder name.') }
+        $allowed = @(([string]$SharedRoots).Split(',') | Where-Object { $_ })
+        $roots = @(([string]$v['STORAGE_ROOTS']).Split(','))
+        if (-not $v.Contains('STORAGE_ROOTS') -or $roots.Count -lt 1) { $errors.Add('STORAGE_ROOTS is missing.') }
+        foreach ($r in $roots) {
+            if (-not (Test-ImpactAbsolutePath -Path $r) -or ($allowed -cnotcontains $r)) { $errors.Add("The storage root '$r' of the model is not one of SHARED_ROOTS."); break }
+        }
+    }
+    if ($errors.Count -gt 0) { return @{ Ok = $false; StorageName = $null; StorageRoots = @(); Errors = @($errors) } }
+    return @{ Ok = $true; StorageName = [string]$v['STORAGE_NAME']; StorageRoots = @($roots); Errors = @() }
+}
+
+function Test-ImpactStoragePaths {
+    <#
+    .SYNOPSIS
+        Checks output_dir and synthpop_dir against the model's storage folders (spec 6.4
+        step 2): output_dir must be <allowed root>/<storage name>/outputs or a folder
+        inside it, synthpop_dir <allowed root>/<storage name>/inputs/synthpop or a folder
+        inside it. The two may lie on different roots. Returns a hashtable: Ok, OutputOk,
+        SynthpopOk, OutputRoot, SynthpopRoot (the root each path lies on).
+    #>
+    param([string]$OutputDir, [string]$SynthpopDir, [string]$StorageName, [string[]]$StorageRoots)
+    $result = @{ Ok = $false; OutputOk = $false; SynthpopOk = $false; OutputRoot = $null; SynthpopRoot = $null }
+    $out = ([string]$OutputDir).TrimEnd('/'); $syn = ([string]$SynthpopDir).TrimEnd('/')
+    foreach ($root in @($StorageRoots)) {
+        $o = "$root/$StorageName/outputs"; $p = "$root/$StorageName/inputs/synthpop"
+        if (-not $result.OutputOk -and ((Test-ImpactAbsolutePath -Path $out) -and ([string]::Equals($out, $o, [System.StringComparison]::Ordinal) -or (Test-ImpactPathIsBelow -Child $out -Parent $o)))) { $result.OutputOk = $true; $result.OutputRoot = $root }
+        if (-not $result.SynthpopOk -and ((Test-ImpactAbsolutePath -Path $syn) -and ([string]::Equals($syn, $p, [System.StringComparison]::Ordinal) -or (Test-ImpactPathIsBelow -Child $syn -Parent $p)))) { $result.SynthpopOk = $true; $result.SynthpopRoot = $root }
+    }
+    $result.Ok = ($result.OutputOk -and $result.SynthpopOk)
+    return $result
+}
+
+function Set-ImpactSimDesignPathLines {
+    <#
+    .SYNOPSIS
+        The text of sim_design.yaml with only the lines output_dir and synthpop_dir
+        changed (the first line of each key at the start of a line; its indentation is
+        kept). Every other line stays exactly as it was.
+    #>
+    param([string]$Text, [string]$OutputDir, [string]$SynthpopDir)
+    $newline = if ($Text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = $Text -split '\r?\n'
+    $doneOut = $false; $doneSyn = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if (-not $doneOut -and $lines[$i] -cmatch '^(\s*)output_dir\s*:') { $lines[$i] = "$($Matches[1])output_dir: $OutputDir"; $doneOut = $true; continue }
+        if (-not $doneSyn -and $lines[$i] -cmatch '^(\s*)synthpop_dir\s*:') { $lines[$i] = "$($Matches[1])synthpop_dir: $SynthpopDir"; $doneSyn = $true }
+    }
+    $result = $lines -join $newline
+    if (-not $doneOut) { $result = $result.TrimEnd("`r", "`n") + "$($newline)output_dir: $OutputDir$newline" }
+    if (-not $doneSyn) { $result = $result.TrimEnd("`r", "`n") + "$($newline)synthpop_dir: $SynthpopDir$newline" }
+    return $result
+}
+
+function ConvertFrom-ImpactDfOutput {
+    <#
+    .SYNOPSIS
+        Free space in GB from the output of 'df -P -B1G <folder>' (the fourth field of the
+        second line); $null when it cannot be read.
+    #>
+    param([AllowEmptyCollection()][string[]]$Lines = @())
+    $data = @($Lines | Where-Object { "$_".Trim() })
+    if ($data.Count -lt 2) { return $null }
+    $fields = @(("$($data[-1])".Trim()) -split '\s+')
+    if ($fields.Count -ge 4 -and $fields[3] -match '^(\d+)(G)?$') { return [long]$Matches[1] }
+    return $null
+}
+
+function Invoke-ImpactRemoteText {
+    <#
+    .SYNOPSIS
+        Runs one command on the workstation over the session's SSH login and returns its
+        output lines.
+    #>
+    param([pscustomobject]$State, [string]$Command)
+    $remoteHost = Get-RemoteHostString -State $State
+    return @(& ssh -n -i $State.Paths.SshPrivate -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 $remoteHost $Command 2>$null)
+}
+
+function Invoke-ImpactStorageRoutine {
+    <#
+    .SYNOPSIS
+        The storage path routine of spec 6.4 at Start in REMOTE. Returns a hashtable:
+        Continue ($false: Start stops here), StorageFolders (the model's storage folder on
+        each allowed root, mounted into the container under the same path).
+    .DESCRIPTION
+        Reads model.conf of the model (MODEL_DIR/<repository folder>/model.conf), checks
+        both paths, warns when a disk in use has less than MIN_FREE_GB free, and for
+        invalid paths shows the right ones and offers to write them into sim_design.yaml
+        (only these two lines change; Start is then refused, and the person presses Start
+        again with the corrected file).
+    #>
+    param([pscustomobject]$State, [string]$SimDesign, [string]$OutputDir, [string]$SynthpopDir)
+    $site = $State.Metadata['SiteSettings']
+    $contact = Get-ImpactAdminContactText -SiteSettings $site
+    $model = Split-Path -Leaf ([string]$State.Paths.RemoteRepo)
+    $confPath = "$($site['MODEL_DIR'])/$model/model.conf"
+    $b64 = (Invoke-ImpactRemoteText -State $State -Command "base64 -w0 $(ConvertTo-PosixShellLiteral -Value $confPath) 2>/dev/null") -join ''
+    $bytes = $null
+    try { if ($b64) { $bytes = [Convert]::FromBase64String($b64) } } catch { $bytes = $null }
+    if (-not $bytes) {
+        Show-ImpactMessage -Text "The model '$model' is not registered on the workstation (no file $confPath), so IMPACT does not know its storage folders. Please tell $contact." -Title 'Model not registered' -Icon 'Error'
+        return @{ Continue = $false }
+    }
+    $conf = ConvertFrom-ImpactModelConf -Bytes $bytes -SharedRoots $site['SHARED_ROOTS']
+    if (-not $conf.Ok) {
+        Show-ImpactMessage -Text "The model file $confPath on the workstation does not follow its rules:`n  - $($conf.Errors -join "`n  - ")`n`nPlease tell $contact." -Title 'Model file not valid' -Icon 'Error'
+        return @{ Continue = $false }
+    }
+    $folders = @($conf.StorageRoots | ForEach-Object { "$_/$($conf.StorageName)" })
+    $check = Test-ImpactStoragePaths -OutputDir $OutputDir -SynthpopDir $SynthpopDir -StorageName $conf.StorageName -StorageRoots $conf.StorageRoots
+    if ($check.Ok) {
+        # Free space of each disk in use (spec 6.4 step 3).
+        $minFree = [long]$site['MIN_FREE_GB']
+        $low = @()
+        foreach ($folder in @($OutputDir, $SynthpopDir) | Sort-Object -Unique) {
+            $free = ConvertFrom-ImpactDfOutput -Lines (Invoke-ImpactRemoteText -State $State -Command "df -P -B1G $(ConvertTo-PosixShellLiteral -Value $folder)")
+            if ($null -ne $free -and $free -lt $minFree) { $low += "$folder ($free GB free)" }
+        }
+        if ($low.Count -gt 0) {
+            $answer = Show-ImpactMessage -Text "Little free space on the disk of:`n  $($low -join "`n  ")`n`nThe site settings ask for at least $minFree GB. Start anyway?" -Title 'Little free space' -Icon 'Warning' -Buttons 'YesNo'
+            if ($answer -ne 'Yes') { return @{ Continue = $false } }
+        }
+        return @{ Continue = $true; StorageFolders = $folders }
+    }
+    # Not valid: show the right paths and offer to write them (spec 6.4 step 4).
+    $root = $conf.StorageRoots[0]
+    if ($conf.StorageRoots.Count -gt 1) {
+        $choice = Show-ImpactChoice -Text "The folders in $SimDesign are not the storage folders of the model '$($conf.StorageName)'. This model may use more than one disk. Which disk should hold its results?" -Title 'Choose the disk' -Choices $conf.StorageRoots
+        if (-not $choice) { return @{ Continue = $false } }
+        $root = $choice
+    }
+    $newOut = "$root/$($conf.StorageName)/outputs"; $newSyn = "$root/$($conf.StorageName)/inputs/synthpop"
+    $text = "The folders in $SimDesign are not the storage folders of the model:`n  output_dir: $OutputDir`n  synthpop_dir: $SynthpopDir`n`nThe right folders are:`n  output_dir: $newOut`n  synthpop_dir: $newSyn`n`nWrite these two lines into $SimDesign? Nothing else in the file changes. Start is not run now; press Start again afterwards."
+    if ((Show-ImpactMessage -Text $text -Title 'Storage folders' -Icon 'Warning' -Buttons 'YesNo') -ne 'Yes') { return @{ Continue = $false } }
+    $yamlB64 = (Invoke-ImpactRemoteText -State $State -Command "base64 -w0 $(ConvertTo-PosixShellLiteral -Value $SimDesign)") -join ''
+    try { $yamlText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($yamlB64)) } catch { $yamlText = $null }
+    if ($null -eq $yamlText) { Show-ImpactMessage -Text "IMPACT could not read $SimDesign on the workstation." -Title 'Storage folders' -Icon 'Error'; return @{ Continue = $false } }
+    $newText = Set-ImpactSimDesignPathLines -Text $yamlText -OutputDir $newOut -SynthpopDir $newSyn
+    $newB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($newText))
+    $target = ConvertTo-PosixShellLiteral -Value $SimDesign
+    $tmp = ConvertTo-PosixShellLiteral -Value "$SimDesign.impact-tmp"
+    $written = Invoke-ImpactRemoteText -State $State -Command "printf '%s' '$newB64' | base64 -d > $tmp && mv -f $tmp $target && echo WRITTEN"
+    if ((@($written) -join ' ') -notmatch 'WRITTEN') { Show-ImpactMessage -Text "IMPACT could not write $SimDesign on the workstation." -Title 'Storage folders' -Icon 'Error'; return @{ Continue = $false } }
+    Write-Log "Storage folders written into ${SimDesign}: output_dir $newOut, synthpop_dir $newSyn" 'Info'
+    Show-ImpactMessage -Text "Written into $($SimDesign):`n  output_dir: $newOut`n  synthpop_dir: $newSyn`n`nPress Start again." -Title 'Storage folders' -Icon 'Information'
+    return @{ Continue = $false }
+}
+
+function Show-ImpactMessage {
+    <#
+    .SYNOPSIS
+        A message box (NonInteractive: only the log, and the answer 'No' for a question).
+        Returns 'OK', 'Yes' or 'No'.
+    #>
+    param([string]$Text, [string]$Title, [ValidateSet('Information','Warning','Error')][string]$Icon = 'Information', [ValidateSet('OK','YesNo')][string]$Buttons = 'OK')
+    Write-Log "$($Title): $Text" $(if ($Icon -eq 'Error') { 'Error' } elseif ($Icon -eq 'Warning') { 'Warn' } else { 'Info' })
+    if ($script:NonInteractive) { return $(if ($Buttons -eq 'YesNo') { 'No' } else { 'OK' }) }
+    return [string]([System.Windows.Forms.MessageBox]::Show($Text, $Title, $Buttons, $Icon))
+}
+
+function Show-ImpactChoice {
+    <#
+    .SYNOPSIS
+        A small dialog with one button per choice; returns the chosen text, or $null
+        (NonInteractive: $null).
+    #>
+    param([string]$Text, [string]$Title, [string[]]$Choices)
+    Write-Log "$($Title): $Text ($($Choices -join ', '))" 'Info'
+    if ($script:NonInteractive) { return $null }
+    $form = New-Object System.Windows.Forms.Form -Property @{ Text = $Title; Size = New-Object System.Drawing.Size(560, (170 + 40 * $Choices.Count)); FormBorderStyle = 'FixedDialog'; MaximizeBox = $false }
+    Set-FormCenterOnCurrentScreen -Form $form
+    Apply-ThemeToForm -Form $form
+    $label = New-Object System.Windows.Forms.Label -Property @{ Text = $Text; Location = New-Object System.Drawing.Point(14, 12); Size = New-Object System.Drawing.Size(520, 80) }
+    Style-Label -Label $label
+    $form.Controls.Add($label)
+    $picked = @{ Value = $null }
+    $y = 100
+    foreach ($c in $Choices) {
+        $b = New-Object System.Windows.Forms.Button -Property @{ Text = $c; Location = New-Object System.Drawing.Point(14, $y); Size = New-Object System.Drawing.Size(520, 32); Tag = $c }
+        Style-Button -Button $b -Variant 'secondary'
+        $b.Add_Click({ param($sender) $picked.Value = [string]$sender.Tag; $form.Close() })
+        $form.Controls.Add($b)
+        $y += 40
+    }
+    [void]$form.ShowDialog()
+    $form.Dispose()
+    return $picked.Value
+}
+
 function Get-ImpactWorkstationPrefill {
     <#
     .SYNOPSIS
@@ -5409,7 +5620,11 @@ function Build-DockerRunCommand {
         [string]$SynthpopDir,
         [string]$SshKeyPath,
         [string]$ContainerUid  = '1000',
-        [string]$ContainerGid  = '1000'
+        [string]$ContainerGid  = '1000',
+        # REMOTE (spec 6.4 step 5): the model's storage folder on each allowed disk, shown
+        # inside the container under the same path, so the paths of sim_design.yaml are
+        # valid there too. Empty in LOCAL.
+        [string[]]$StorageFolders = @()
     )
 
     # The repository folder in the form Docker uses. LOCAL: 'C:\repos\x' becomes
@@ -5495,6 +5710,9 @@ function Build-DockerRunCommand {
     # Only the private key is mounted from the host. The github.com host key is
     # written inside the container by Get-ContainerSshSetupCommand, so the
     # container does not depend on the host's known_hosts file.
+    if ($State.ContainerLocation -ne 'LOCAL') {
+        foreach ($folder in @($StorageFolders | Where-Object { $_ })) { $dockerArgs += @('--mount', "type=bind,source=$folder,target=$folder") }
+    }
     $dockerArgs += @('--mount',"type=bind,source=$SshKeyPath,target=/keys/id_ed25519_$($State.UserName),readonly",
                      '--workdir',"/home/rstudio/$($State.SelectedRepo)",
                      $ImageName)
@@ -5988,6 +6206,9 @@ Export-ModuleMember -Function @(
     'Select-ImpactWorkstationPort'
     'Start-ImpactSessionTunnel'
     'Get-ImpactSessionWorkstationPort'
+    'Invoke-ImpactStorageRoutine'
+    'Show-ImpactMessage'
+    'Show-ImpactChoice'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'
