@@ -12,9 +12,19 @@ Two files exist only here:
 - `dockerignore_for_repository_root`, the text of the file `.dockerignore` that lies at the
   top of every model repository, next to `docker_setup`.
 
-`impact_model.json` here carries the values of the Base model, and `Dockerfile.IMPACTncdGER`
-is the one of the Base model repository. The other model repositories keep their own values
-in `impact_model.json` (see `README.md`, section 5).
+`impact_model.json` here carries the values of the Base model. The other model repositories
+keep their own values in `impact_model.json` (see `README.md`, section 5).
+
+`Dockerfile.IMPACTncdGER` was made from the `Dockerfile.IMPACTncdGER` that the main
+branches of the GLP1 and Meat repositories carry before version 2 of this folder. Its
+default names are those of the Base model (the repository `IMPACT-NCD-Germany_Base` and
+the package folder `Rpackage/IMPACTncd_Ger_model_pkg`). The Base repository's own
+`Dockerfile.IMPACTncdGER` names the repository in other lines (`ARG REPO_NAME` and
+`ENV FINAL_REPO_NAME`), so Base gets the changes of this folder by hand, as point 2 below
+says for such a repository. In the step-by-step guide that the administrator received with
+version 2 of this folder (`README_FIRST.md`), this is the path of step 3 for a
+`Dockerfile.IMPACTncdGER` that differs: step 5 leaves out the line that copies this file,
+and the changes of `Dockerfile.changes.md` are made by hand.
 
 This repository is public. In both Dockerfiles of this copy, the line `LABEL maintainer=...`
 therefore holds the placeholder `(as in the model repository)`. Each model repository keeps

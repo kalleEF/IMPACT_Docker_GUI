@@ -54,13 +54,30 @@
 #                             this setting the test image is built on the stand-in. The
 #                             stand-in is built in both cases, because the helper containers
 #                             and the stand-in SSH server of the tests use it.
+#   IMPACT_TEST_REQUIRE_GITHUB   "1": the eight checks of the real GitHub (group git,
+#                             real_github_checks) must run. A check that cannot reach GitHub
+#                             is then a FAIL; without this setting it is a "skip". The CI job
+#                             docker-setup-tests sets it, because GitHub's runners can reach
+#                             GitHub. Leave it unset on a computer without internet. Any value
+#                             other than "1", "0" or none ends the script (exit code 2).
 #   IMPACT_TEST_FAKE_GITHUB   only for a check of the tests themselves; leave it unset for a
-#                             normal run. "accepted" or "refused" runs the checks of the real
-#                             GitHub (group git, real_github_checks) once more against the
-#                             stand-in SSH server, under the names github.com and
-#                             ssh.github.com. "accepted": the stand-in's keys are stored as
-#                             GitHub's, so every one of these lines must pass. "refused": they
-#                             are not stored, so every one of these lines must FAIL.
+#                             normal run. Each value runs the checks of the real GitHub once
+#                             more, in the group git, against a stand-in under the names
+#                             github.com and ssh.github.com:
+#                               accepted     the stand-in SSH server, its keys stored as
+#                                            GitHub's: every one of these lines must pass;
+#                               refused      the same server, its keys not stored: every one
+#                                            of these lines must FAIL;
+#                               unreachable  a helper that refuses the connection on port 22
+#                                            and never answers on port 443: every one of
+#                                            these lines must be "skip", or FAIL with
+#                                            IMPACT_TEST_REQUIRE_GITHUB=1;
+#                               unexpected   a helper that ends the connection after SSH's
+#                                            greeting on port 22 and breaks it off on port
+#                                            443 (answers that are neither SSH nor a sign of
+#                                            a missing network): every one of these lines
+#                                            must FAIL.
+#                             Any other value ends the script (exit code 2).
 #
 # WHAT IT CHANGES ON THE COMPUTER
 #   - Docker images named <prefix>*:local. They stay, so the next run is fast. Files named
@@ -158,6 +175,17 @@ PREFIX="${IMPACT_TEST_PREFIX:-impact-setup-test}"
 IMG_PREREQ="${IMPACT_TEST_PREREQ_IMAGE:-impact-setup-test-prereq:local}"
 BASE_IMAGE="${IMPACT_TEST_BASE_IMAGE:-}"
 FAKE_GITHUB="${IMPACT_TEST_FAKE_GITHUB:-}"
+REQUIRE_GITHUB="${IMPACT_TEST_REQUIRE_GITHUB:-}"
+# Both settings decide whether a check counts: a mistyped value must not be ignored
+# without a word, so it ends the script.
+case "$FAKE_GITHUB" in
+    ""|accepted|refused|unreachable|unexpected) ;;
+    *) echo "IMPACT_TEST_FAKE_GITHUB=$FAKE_GITHUB is not known (known: accepted, refused, unreachable, unexpected; or leave it unset)" >&2; exit 2 ;;
+esac
+case "$REQUIRE_GITHUB" in
+    ""|0|1) ;;
+    *) echo "IMPACT_TEST_REQUIRE_GITHUB=$REQUIRE_GITHUB is not known (known: 1 or 0; or leave it unset)" >&2; exit 2 ;;
+esac
 IMG="$PREFIX:local"
 IMG_CLASH="$PREFIX-clash:local"
 IMG_PROBE="$PREFIX-probe:local"
@@ -1736,13 +1764,15 @@ known_gap_checks() {
 # connection ends with "Permission denied (...)" (GitHub answers "Permission denied
 # (publickey)"): ok. "Host key verification failed" means that the server showed a key
 # that is not stored, and "no matching host key type" that it offers no key of a
-# published type: both FAIL. Any other answer means that the server cannot be reached
-# from here (no name resolution, no network): skip, with the first line of the answer.
+# published type: both FAIL. An answer that shows that the server cannot be reached from
+# here (see github_unreachable_reason) is a "skip" with that reason, or a FAIL with
+# IMPACT_TEST_REQUIRE_GITHUB=1. Every other answer is a FAIL: SSH reached something, and
+# it did not behave as GitHub does.
 # WHERE names the servers in the test lines. "timeout 30" ends a connection after 30
 # seconds at the latest.
 real_github_checks() {
     # "local -a NAME" makes a list that exists only inside the function.
-    local short="$1" key="$2" where="$3" target host port type name out
+    local short="$1" key="$2" where="$3" target host port type name out reason
     local -a type_opts
     for target in github.com:22 ssh.github.com:443; do
         host="${target%%:*}"
@@ -1759,11 +1789,100 @@ real_github_checks() {
                 bad "$name" "the server showed a host key that is not one of the stored keys:" "$out"
             elif [[ "$out" == *"no matching host key type"* ]]; then
                 bad "$name" "the server offers no host key of this type:" "$out"
+            # 'elif NAME="$(command)"' keeps what the command prints in NAME and takes
+            # this branch when the command succeeded. "tr -d '\r'" removes the carriage
+            # returns that SSH puts at the end of its messages.
+            elif reason="$(github_unreachable_reason "$out" "$host" "$port")"; then
+                if [[ "$REQUIRE_GITHUB" == 1 ]]; then
+                    bad "$name" "$host cannot be reached from here ($reason), and IMPACT_TEST_REQUIRE_GITHUB=1 requires this check to run:" "$out"
+                else
+                    skip "$name" "$host cannot be reached from here, $reason: $(head -n 1 <<< "$out" | tr -d '\r')"
+                fi
             else
-                skip "$name" "$host cannot be reached from here: $(head -n 1 <<< "$out")"
+                bad "$name" "an unexpected answer: neither the refusal of the test key nor a sign that $host cannot be reached:" "$out"
             fi
         done
     done
+}
+
+# github_unreachable_reason OUTPUT HOST PORT: prints in plain words why SSH could not
+# reach HOST on PORT, and succeeds, when OUTPUT (what SSH printed) is one of the answers
+# that show this; otherwise it prints nothing and fails. These are the answers:
+#   "Could not resolve hostname HOST": the name cannot be resolved (no name service);
+#   "connect to host HOST port PORT: Network is unreachable" or "...: No route to host":
+#       the network leads nowhere near the server;
+#   "connect to host HOST port PORT: Connection refused": nothing answers on that port;
+#   "connect to host HOST port PORT: Connection timed out", or "Connection timed out
+#       during banner exchange": no answer within the 10 seconds of ConnectTimeout,
+#       either to the connection itself or to SSH's greeting.
+# In a pattern of "case", text between double quotes is taken as written, also "$host".
+github_unreachable_reason() {
+    local out="$1" host="$2" port="$3"
+    case "$out" in
+        *"Could not resolve hostname $host:"*)                          echo "the name cannot be resolved" ;;
+        *"connect to host $host port $port: Network is unreachable"*)   echo "the network is unreachable" ;;
+        *"connect to host $host port $port: No route to host"*)         echo "the network has no route to the server" ;;
+        *"connect to host $host port $port: Connection refused"*)       echo "the connection is refused" ;;
+        *"connect to host $host port $port: Connection timed out"*)     echo "the connection times out" ;;
+        *"Connection timed out during banner exchange"*)                echo "the server does not answer in time" ;;
+        *) return 1 ;;
+    esac
+}
+
+# fake_github_checks MODE: only for the test-only setting IMPACT_TEST_FAKE_GITHUB with
+# the values "unreachable" or "unexpected" (see the header). A helper container on the
+# test network plays GitHub's two servers badly, and real_github_checks runs from the
+# container "git" against it. A line in the container's /etc/hosts, the file that SSH
+# reads before it asks the name service, sends the names github.com and ssh.github.com
+# to the helper; the file is put back afterwards. The helper is a small Python program:
+#   unreachable  nothing listens on port 22, so a connection is refused; on port 443 it
+#                takes the connection and never sends anything, so SSH gives up after
+#                10 seconds;
+#   unexpected   on port 22 it reads SSH's greeting and ends the connection; on port
+#                443 it breaks each connection off at once ("SO_LINGER" with a time of 0
+#                makes "close" send a reset).
+fake_github_checks() {
+    local mode="$1" ip tries=0
+    docker rm -f "$(cname fakegithub)" > /dev/null 2>&1
+    docker run -d --name "$(cname fakegithub)" --label "impact.test=$PREFIX" --network "$NETWORK" \
+        --entrypoint python3 "$IMG_PREREQ" -c '
+import socket, struct, sys, threading, time
+mode = sys.argv[1]
+held = []                                   # connections kept open without an answer
+def serve(port, how):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", port))
+    s.listen(16)
+    while True:
+        c, _ = s.accept()
+        if how == "silent":
+            held.append(c)
+        elif how == "close":
+            c.recv(256)                     # the greeting of SSH, then an orderly end
+            c.close()
+        else:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            c.close()
+plan = {"unreachable": [(443, "silent")], "unexpected": [(22, "close"), (443, "reset")]}[mode]
+for port, how in plan:
+    threading.Thread(target=serve, args=(port, how), daemon=True).start()
+print("FAKE-GITHUB-READY", flush=True)
+while True:
+    time.sleep(3600)
+' "$mode" > /dev/null
+    while (( tries < 60 )) && ! docker logs "$(cname fakegithub)" 2>&1 | grep -q 'FAKE-GITHUB-READY'; do
+        sleep 0.5
+        tries=$((tries + 1))
+    done
+    ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(cname fakegithub)")"
+    in_container git /bin/bash -c "cp /etc/hosts /tmp/hosts.saved && printf '%s github.com ssh.github.com\n' '$ip' >> /etc/hosts"
+    as_rstudio git ssh-keygen -q -t ed25519 -N '' -f /tmp/unknown-test-key > /dev/null 2>&1
+    real_github_checks git /tmp/unknown-test-key "helper as GitHub (IMPACT_TEST_FAKE_GITHUB=$mode)"
+    # "cat A > B" writes into the existing file B: /etc/hosts is a file that Docker mounts
+    # into the container, and it cannot be replaced by another file.
+    in_container git /bin/bash -c "cat /tmp/hosts.saved > /etc/hosts && rm -f /tmp/hosts.saved /tmp/unknown-test-key /tmp/unknown-test-key.pub"
+    docker rm -f "$(cname fakegithub)" > /dev/null 2>&1
 }
 
 group_git() {
@@ -2054,6 +2173,11 @@ group_git() {
             as_rstudio git ssh-keygen -q -t ed25519 -N '' -f /tmp/unknown-test-key > /dev/null 2>&1
             real_github_checks git /tmp/unknown-test-key "stand-in as GitHub, its keys not stored (IMPACT_TEST_FAKE_GITHUB=refused)"
         fi
+        # Only with IMPACT_TEST_FAKE_GITHUB=unreachable or unexpected: the same checks
+        # against a helper that plays GitHub badly (see fake_github_checks).
+        if [[ "$FAKE_GITHUB" == unreachable || "$FAKE_GITHUB" == unexpected ]]; then
+            fake_github_checks "$FAKE_GITHUB"
+        fi
 
         # --- Wrong github.com keys in the user's file -------------------------------------
         # The script rebuilds the github.com part of known_hosts at every start: it drops
@@ -2092,7 +2216,8 @@ group_git() {
 
     # --- The real GitHub, when it can be reached ---------------------------------------------
     # With internet access the stored keys can be checked against the real servers (see
-    # real_github_checks). Without internet these tests are skipped.
+    # real_github_checks). Without internet these tests are skipped, or they fail with
+    # IMPACT_TEST_REQUIRE_GITHUB=1.
     make_fixture online "$PERSON_UID" "$SHARED_GID"
     set_mounts online
     start online "$IMG" "${ENV_OPTS[@]}" --workdir "$REPO_IN_CONTAINER" "${GUI_MOUNTS[@]}"

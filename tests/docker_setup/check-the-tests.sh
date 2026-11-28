@@ -93,6 +93,9 @@
 #
 # SETTINGS
 #   IMPACT_TEST_TMP   as for run-tests.sh: where the temporary folders are created.
+#   The other settings of run-tests.sh reach it unchanged, for example
+#   IMPACT_TEST_REQUIRE_GITHUB in the CI job. They can only add failures to a run, and a
+#   mutant counts as caught when the tests named for it fail.
 #
 # EXIT CODE
 #   0 when every mutant was caught, 1 when at least one was not, 2 when a mutant could

@@ -255,7 +255,10 @@ bash tests/docker_setup/check-the-tests.sh            # the fourteen deliberate 
   `impact-setup-test`), so later runs are faster and need no network. Eight tests check
   GitHub's host keys against the real servers, github.com on port 22 and ssh.github.com on
   port 443, each with the key type SSH chooses and once for each published key type;
-  without internet they are reported as `skip`.
+  without internet they are reported as `skip`, and with `IMPACT_TEST_REQUIRE_GITHUB=1` as
+  `FAIL`. Only an answer that shows that GitHub cannot be reached counts as no internet (the
+  name cannot be resolved, the network is unreachable, the connection is refused or times
+  out); any other unexpected answer is a `FAIL`.
 - Three tests of the group `git` report a known gap of the GUI as `skip`, for as long as
   the GUI's in-container set-up (`Get-ContainerSshSetupCommand`) scans GitHub's host keys
   without a check: after that scan, a person's own `HostKeyAlias github.com` in
@@ -285,7 +288,8 @@ them):
 | `IMPACT_DOCKER_SETUP_DIR` | The `docker_setup` folder to test (default: `docker_setup/` of this repository), for example the folder of a model repository. |
 | `IMPACT_TEST_BASE_IMAGE` | An existing image to build the test image on, used as it is, for example the real prerequisite image of a model after `docker pull`. |
 | `IMPACT_TEST_BUILD_OPTS` | Extra options for `docker build`, for example `--network host`. |
-| `IMPACT_TEST_FAKE_GITHUB` | Only for a check of the tests themselves; leave it unset. `accepted` or `refused` runs the checks of the real GitHub once more against the stand-in SSH server of the group `git`: with `accepted` they must all pass, with `refused` they must all fail. |
+| `IMPACT_TEST_REQUIRE_GITHUB` | `1`: the eight checks of the real GitHub must run, so a check that cannot reach GitHub is a `FAIL`. The job `docker-setup-tests` sets it, because GitHub's runners reach GitHub. Leave it unset on a computer without internet. Any value other than `1` or `0` ends the script with exit code 2. |
+| `IMPACT_TEST_FAKE_GITHUB` | Only for a check of the tests themselves; leave it unset. Each value runs the checks of the real GitHub once more in the group `git`, against a stand-in under the names github.com and ssh.github.com: `accepted` (the stand-in SSH server, its keys stored as GitHub's): they must all pass; `refused` (its keys not stored): they must all fail; `unreachable` (a helper that refuses the connection on port 22 and never answers on port 443): they must all be `skip`, or `FAIL` with `IMPACT_TEST_REQUIRE_GITHUB=1`; `unexpected` (a helper that ends or breaks off every connection): they must all fail. Any other value ends the script with exit code 2. |
 
 What the scripts change on the computer: Docker images named `impact-setup-test*:local`
 (they stay; `check-the-tests.sh` removes its own `impact-setup-mutant-*` images at the end),
@@ -344,7 +348,9 @@ the push with the newest one; for a pull request, its changes since it branched 
 tells `docker-setup-tests` to run when a file below `docker_setup/` or `tests/docker_setup/`
 changed, or the module `current_version/IMPACT_Docker_GUI.psm1` (the tests run the module's
 in-container SSH set-up), and whenever it cannot compare (for example after a forced push).
-A change of another file of `current_version/` alone does not start them.
+A change of another file of `current_version/` alone does not start them. After a change of
+the job `docker-setup-tests` in `test.yml`, start the workflow by hand: the gate does not
+look at the workflow file.
 
 | Job | Runner | Runs on | What it does |
 |---|---|---|---|
@@ -354,7 +360,7 @@ A change of another file of `current_version/` alone does not start them.
 | `image-validation` | `ubuntu-latest` | manual with run_e2e, weekly; after `docker-ssh-tests` | Preflight, then builds the real image and validates the container. Before the build it copies the start-up files of `docker_setup/` of this repository over the cloned model repository (`IMPACT_E2E_DOCKER_SETUP_DIR`, see [Environment variables](#environment-variables)), so the real model image is built with the reference start-up scripts. 45 min timeout. |
 | `remote-e2e` | `ubuntu-latest` | manual with run_e2e, weekly; after `docker-ssh-tests` | Builds the workstation container (SSH port 2222), Preflight (the key path is set for the whole job, so Preflight checks it), then the full DooD flow. It builds the model repository with its own `docker_setup`. 60 min timeout. |
 | `docker-setup-gate` | `ubuntu-latest` | every run of the workflow | Decides with git whether `docker-setup-tests` runs (see above). |
-| `docker-setup-tests` | `ubuntu-latest` | when `docker-setup-gate` says so: push or pull request that changes `docker_setup/`, `tests/docker_setup/` or `current_version/IMPACT_Docker_GUI.psm1`, manual, weekly | Builds the test images (`run-tests.sh --only '^build$'`: only the build, which always comes first), runs all docker_setup tests, then `check-the-tests.sh`, and checks the reference `.dockerignore` with a real build. About 27 minutes once the images are downloaded; the first download and build add a few minutes. 60 min timeout. No token needed. |
+| `docker-setup-tests` | `ubuntu-latest` | when `docker-setup-gate` says so: push or pull request that changes `docker_setup/`, `tests/docker_setup/` or `current_version/IMPACT_Docker_GUI.psm1`, manual, weekly | Builds the test images (`run-tests.sh --only '^build$'`: only the build, which always comes first), runs all docker_setup tests, then `check-the-tests.sh`, and checks the reference `.dockerignore` with a real build. The job sets `IMPACT_TEST_REQUIRE_GITHUB=1`, so the eight checks of the real GitHub must run there. About 27 minutes once the images are downloaded; the first download and build add a few minutes. 60 min timeout. No token needed. |
 
 Failed jobs upload their result XML; the E2E jobs also upload container logs and `docker inspect` output. `docker-setup-tests` prints its results into the job log and uploads the full output of each mutant that was not caught.
 

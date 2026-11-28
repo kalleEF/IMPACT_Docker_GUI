@@ -387,8 +387,11 @@ write_file() {
 #       (GitHub.com), with several names (other.example,github.com), with patterns
 #       (*.com), and lines stored in coded ("hashed") form. "ssh-keygen -F NAME -f FILE"
 #       lists exactly the lines SSH finds for NAME, each after a line
-#       "# Host NAME found: line N"; sed takes the numbers N. An awk filter on the names
-#       catches the same lines when ssh-keygen is missing;
+#       "# Host NAME found: line N"; sed takes the numbers N. When ssh-keygen is
+#       missing, an awk filter drops the lines that name these servers in plain text,
+#       in any mix of capital and small letters and among several names. Lines with
+#       patterns or in coded form need ssh-keygen; the image has it, because the
+#       package openssh-client installs it together with ssh;
 #     - all other lines are kept as they are;
 #     - GitHub's three published keys are added under the name github.com (with
 #       WITH_ALIAS=1 also under the names github.com-published, ssh.github.com and

@@ -605,6 +605,12 @@ jobs:
     needs: [docker-setup-gate]
     if: needs.docker-setup-gate.outputs.run_docker_setup == 'true'
     timeout-minutes: 60
+    # IMPACT_TEST_REQUIRE_GITHUB=1: the eight checks of the real github.com
+    # and ssh.github.com in run-tests.sh must run here. GitHub's runners
+    # reach GitHub, so a check that cannot reach it fails the job. A setting
+    # of the tests only; the image never reads it.
+    env:
+      IMPACT_TEST_REQUIRE_GITHUB: '1'
     # IMPACT_TEST_TMP in the steps below: where the two test scripts create
     # their work folders, with the folders they mount into the test
     # containers. runner.temp is the runner's own temporary folder, emptied
@@ -632,7 +638,8 @@ jobs:
       # runs again, from Docker's build cache). The script prints one line
       # per test ("ok", "FAIL" with the reason, or "skip" with the reason)
       # and a summary. Exit code 1 (a test failed) or 2 (the tests could not
-      # run) fails the job.
+      # run) fails the job. The checks of the real GitHub end as "ok" or
+      # "FAIL" here (IMPACT_TEST_REQUIRE_GITHUB=1, set for the whole job).
       - name: Run the docker_setup tests
         timeout-minutes: 25
         env:
