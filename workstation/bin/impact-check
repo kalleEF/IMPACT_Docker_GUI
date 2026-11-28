@@ -47,6 +47,13 @@
 #    7 Accounts                 15 Containers without IMPACT labels
 #    8 Models and extras
 #
+# During the switch-over
+#   While the transition note of impact-share-folder names folders (option
+#   --transition-user), block 7 names the transition account, and a login
+#   key that one colleague's account shares with the transition account is
+#   reported as expected (version 2.0 logs in there with it). A key that
+#   two personal accounts share is a warning at all times.
+#
 # Time
 #   Usually well below a minute. The size of each home folder is measured
 #   with a time limit of 60 seconds per folder; the shared storage is only

@@ -53,6 +53,9 @@ LABELLED_IMAGE='impact-test-model:alice-example'
 WATCHED=(/etc/impact /opt/impact /srv /usr/local/bin /usr/local/sbin /home /mnt/disk_a /mnt/disk_b)
 EXCLUDES=(--exclude /home/user --exclude /home/ubuntu)
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     local image
     # A stand-in docker of another test file must not be mistaken for the
@@ -97,6 +100,9 @@ suite_setup() {
     docker import --change "LABEL impact.account=$ALICE" "$TEST_SUITE_TMP/empty.tar" "$LABELLED_IMAGE" >/dev/null
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     remove_docker_objects
     sys_clean_slate

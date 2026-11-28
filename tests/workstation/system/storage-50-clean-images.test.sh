@@ -50,6 +50,9 @@ CLEAN=/usr/local/bin/impact-clean-images
 TEST_IMAGES=(example-model:alice other-model:alice used-model:alice example-model:bob
     example-model:ghost impact-test-weird:tag impact-test-plain:latest)
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     # A stand-in docker of another test file must not be mistaken for the
     # real one.
@@ -84,6 +87,9 @@ suite_setup() {
     docker create --name impact-test-user used-model:alice /bin/true >/dev/null
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     remove_test_docker_objects
     sys_clean_slate

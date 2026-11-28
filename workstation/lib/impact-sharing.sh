@@ -135,6 +135,17 @@ IMPACT_SHARING_GID=''        # its number
 IMPACT_SHARING_ACCOUNT=''    # transition account, or empty
 IMPACT_SHARING_UID=''        # its user number, or empty
 IMPACT_SHARING_STATE=''      # "present", "absent" or empty
+IMPACT_SHARING_SOURCE=''     # where the transition account comes from:
+                             # "option" (--transition-user or
+                             # --remove-transition-user), "note" (the
+                             # transition note, see impact-storage.sh) or empty
+IMPACT_SHARING_NOTE_CHANGE='' # the change of the transition note that this
+                             # run makes when its walk ends: "added" (the
+                             # folder goes onto the note), "removed" (off
+                             # the note) or empty
+IMPACT_SHARING_NOTE_FOLDERS='' # the FOLDERS text the note gets then
+IMPACT_SHARING_NOTE_TAKEN='' # the noted folders that the change takes off
+                             # the note (comma-separated), for --restore
 IMPACT_SHARING_QUICK=0       # 1 = --repair: files only after the quick test
 IMPACT_SHARING_APPLY=0       # 1 = change; 0 = only count (dry run)
 IMPACT_SHARING_MODE_WORD='full'   # "full" or "repair", for run.info
@@ -148,6 +159,8 @@ IMPACT_SHARING_EARLIER=()    # backup folders of earlier runs on the same
 IMPACT_SHARING_TEXT=''       # result of impact_sharing_unescape
 IMPACT_SHARING_BACKUP=''     # the backup folder of this run, once created
 IMPACT_SHARING_RUNNING=0     # 1 while a changing walk or restore runs
+IMPACT_SHARING_NOTE_DONE=0   # 1 once the walk has written the change of
+                             # the transition note
 declare -gA IMPACT_SHARING_COUNT=()     # counters, see impact__sharing_reset
 declare -gA IMPACT_SHARING_DIR_WHY=()   # folders that deviate, per reason
 declare -gA IMPACT_SHARING_FILE_WHY=()  # files that deviate, per reason
@@ -310,12 +323,17 @@ impact_sharing_bytes() {
 #     setgid   (folder) setgid is missing
 #     access   the owning group may not read and write (folders: and
 #              enter), or the mask limits it; for a file that its owner may
-#              execute: the group may not execute
+#              execute: the group may not execute; for a file that its
+#              owner may not execute: the group may execute, or the mask
+#              allows execution (a further named entry could execute it).
+#              "May" means the right of the entry together with the mask.
 #     default  (folder) the default ACL does not give owner and group read,
 #              write and enter, limits them by a mask, or gives all others
 #              other rights than the folder itself
 #     user     the entry of the transition account is missing or wrong
-#              ("present"), or exists ("absent")
+#              ("present": a folder needs read, write and enter; a file
+#              read and write, and execute exactly when its owner may), or
+#              exists ("absent")
 #   The last line is "COUNT <number of entries>". With bk set, the complete
 #   getfacl record of every deviating entry is added to the file bk, with
 #   two extra lines "# impact-type:" and "# impact-inode:".
@@ -325,7 +343,18 @@ impact__sharing_classify_program() {
     cat <<'AWK_PROGRAM'
 function get(key) { return (key in acl) ? acl[key] : "" }
 function add(list, word) { return (list == "") ? word : list "," word }
-function finish(    line, parts, kind, words, g, m, i) {
+function eff(rights,    out, i, c) {
+    # The rights an entry really gives: each right of the entry counts only
+    # when the mask has it too. Without a mask the entry counts as it is.
+    if (!("mask:" in acl)) return rights
+    out = ""
+    for (i = 1; i <= 3; i++) {
+        c = substr(rights, i, 1)
+        out = out ((c != "" && c != "-" && substr(acl["mask:"], i, 1) != "-") ? c : "-")
+    }
+    return out
+}
+function finish(    line, parts, kind, words, g, te, ox, i) {
     if (open == 0) return
     open = 0
     if ((getline line < info) <= 0) { broken = 1; return }
@@ -342,11 +371,19 @@ function finish(    line, parts, kind, words, g, m, i) {
         if (state == "present" && (get("user:" uid) != "rwx" || get("default:user:" uid) != "rwx")) words = add(words, "user")
         if (state == "absent" && ((("user:" uid) in acl) || (("default:user:" uid) in acl))) words = add(words, "user")
     } else {
-        g = get("group:")
-        m = ("mask:" in acl) ? acl["mask:"] : "rwx"
-        if (substr(g, 1, 2) != "rw" || substr(m, 1, 2) != "rw") words = add(words, "access")
-        else if (substr(get("user:"), 3, 1) == "x" && (substr(g, 3, 1) != "x" || substr(m, 3, 1) != "x")) words = add(words, "access")
-        if (state == "present" && substr(get("user:" uid), 1, 2) != "rw") words = add(words, "user")
+        # ox: the owner may execute the file. The group (and the transition
+        # account) may execute exactly then.
+        ox = (substr(get("user:"), 3, 1) == "x")
+        g = eff(get("group:"))
+        if (substr(g, 1, 2) != "rw") words = add(words, "access")
+        else if (ox && substr(g, 3, 1) != "x") words = add(words, "access")
+        else if (!ox && (substr(g, 3, 1) == "x" || (("mask:" in acl) && substr(acl["mask:"], 3, 1) == "x"))) words = add(words, "access")
+        if (state == "present") {
+            # te: the rights of the transition account's entry. (The name
+            # "n" is taken: it counts the lines of the record.)
+            te = eff(get("user:" uid))
+            if (substr(te, 1, 2) != "rw" || (ox && substr(te, 3, 1) != "x") || (!ox && substr(te, 3, 1) == "x")) words = add(words, "user")
+        }
         if (state == "absent" && (("user:" uid) in acl)) words = add(words, "user")
     }
     if (words == "") {
@@ -623,7 +660,18 @@ impact__sharing_run_info() {
         printf 'GROUP=%s\n' "$IMPACT_SHARING_GROUP"
         printf 'GROUP_NUMBER=%s\n' "$IMPACT_SHARING_GID"
         printf 'TRANSITION_ACCOUNT=%s\n' "$IMPACT_SHARING_ACCOUNT"
+        printf 'TRANSITION_USER_NUMBER=%s\n' "$IMPACT_SHARING_UID"
         printf 'TRANSITION_STATE=%s\n' "$IMPACT_SHARING_STATE"
+        printf 'TRANSITION_SOURCE=%s\n' "$IMPACT_SHARING_SOURCE"
+        # The change of the transition note, once it is written, and the
+        # noted folders it took off the note: --restore takes it back.
+        if ((IMPACT_SHARING_NOTE_DONE == 1)); then
+            printf 'TRANSITION_NOTE=%s\n' "$IMPACT_SHARING_NOTE_CHANGE"
+            printf 'TRANSITION_NOTE_TAKEN=%s\n' "$IMPACT_SHARING_NOTE_TAKEN"
+        else
+            printf 'TRANSITION_NOTE=\n'
+            printf 'TRANSITION_NOTE_TAKEN=\n'
+        fi
         printf 'MODE=%s\n' "$IMPACT_SHARING_MODE_WORD"
         printf 'STARTED=%s\n' "$IMPACT__SHARING_STARTED"
         printf 'STATE=%s\n' "$state"
@@ -937,6 +985,117 @@ impact__sharing_on_exit() {
     fi
 }
 
+# impact__sharing_note_header
+#   Internal: prints the first lines of a new transition note.
+impact__sharing_note_header() {
+    printf '%s\n' '# IMPACT Docker GUI: transition note of impact-share-folder. Written by the IMPACT commands.'
+    printf '%s\n' '# The account below keeps read and write access to the folders below (the switch-over'
+    printf '%s\n' '# from version 2.0). Change it only with impact-share-folder --transition-user and'
+    printf '%s\n' '# --remove-transition-user.'
+}
+
+# impact__sharing_note_help KEY
+#   Internal: the keys of the note need no explanation of their own (the
+#   header explains the file).
+impact__sharing_note_help() {
+    return 0
+}
+
+# impact_sharing_note_write ACCOUNT USER_NUMBER FOLDERS_TEXT
+#   Writes the transition note (/opt/impact/admin/transition.conf, mode 600,
+#   owner root) in one step: the account, its user number, and the folders
+#   in the transition, comma-separated (empty: no folder). Other lines of
+#   an existing note are kept. Needs root rights.
+#   Result: failure with an error line when the note cannot be written.
+#   Example: impact_sharing_note_write oldshared 1001 /mnt/disk_a/shared/Example
+impact_sharing_note_write() {
+    local content
+    local -A values=(
+        [TRANSITION_RECORD_VERSION]=1 [ACCOUNT]="$1" [USER_NUMBER]="$2"
+        [FOLDERS]="$3" [CHANGED]="$(impact_now_utc)"
+    )
+    if [[ ! -d "$IMPACT_ADMIN_DIR" || -L "$IMPACT_ADMIN_DIR" ]]; then
+        impact_error "$IMPACT_ADMIN_DIR is no real folder, so the transition note cannot be written."
+        return 1
+    fi
+    content="$(impact__kv_render "$IMPACT_TRANSITION_FILE" values IMPACT_TRANSITION_KEYS impact__sharing_note_help impact__sharing_note_header)" || return 1
+    printf '%s\n' "$content" | impact_write_file_atomic "$IMPACT_TRANSITION_FILE" 600 root root
+}
+
+# impact_sharing_note_plan CHANGE TARGET
+#   Works out a change of the loaded transition note for the folder TARGET
+#   (fully resolved). CHANGE "added": TARGET goes onto the note, and noted
+#   folders inside TARGET come off it (TARGET holds them now). CHANGE
+#   "removed": TARGET and every noted folder inside it come off the note.
+#   Sets IMPACT_SHARING_NOTE_FOLDERS (the new FOLDERS text) and
+#   IMPACT_SHARING_NOTE_TAKEN (the noted folders that come off the note,
+#   comma-separated). Pure text; nothing is written.
+impact_sharing_note_plan() {
+    local change="$1" target="$2" folder kept='' taken=''
+    for folder in "${IMPACT_TRANSITION_FOLDERS[@]}"; do
+        if [[ "$folder" == "$target" ]] || impact_path_is_below "$folder" "$target"; then
+            taken+="${taken:+,}$folder"
+        else
+            kept+="${kept:+,}$folder"
+        fi
+    done
+    if [[ "$change" == 'added' ]]; then
+        kept+="${kept:+,}$target"
+    fi
+    IMPACT_SHARING_NOTE_FOLDERS="$kept"
+    IMPACT_SHARING_NOTE_TAKEN="$taken"
+}
+
+# impact_sharing_note_restore_plan
+#   For --restore: works out how the transition note goes back to its state
+#   before the run of the backup (IMPACT_SHARING_RUN, from run.info) with
+#   the loaded note. A run that put its folder onto the note ("added") has
+#   it taken off again, and the folders it took off come back; a run that
+#   took folders off ("removed") has them put back.
+#   Sets IMPACT_SHARING_NOTE_FOLDERS (the FOLDERS text after the restore),
+#   IMPACT_SHARING_ACCOUNT and IMPACT_SHARING_UID (the account of the note
+#   then).
+#   Result: 0 a change of the note is needed; 1 nothing to do for the note;
+#   2 the note names another account now (the reason is in
+#   IMPACT_STORAGE_ERROR; the note is left alone).
+impact_sharing_note_restore_plan() {
+    local change="${IMPACT_SHARING_RUN[TRANSITION_NOTE]:-}" target="${IMPACT_SHARING_RUN[TARGET]}"
+    local account="${IMPACT_SHARING_RUN[TRANSITION_ACCOUNT]:-}" uid="${IMPACT_SHARING_RUN[TRANSITION_USER_NUMBER]:-}"
+    local folder new='' current=''
+    local -a taken=() result=()
+    IMPACT_STORAGE_ERROR=''
+    [[ "$change" == 'added' || "$change" == 'removed' ]] || return 1
+    if ! impact_valid_account_name "$account" || ! [[ "$uid" =~ ^[0-9]{1,10}$ ]]; then
+        IMPACT_STORAGE_ERROR="The run.info of the backup names no usable transition account, so the transition note is left alone."
+        return 2
+    fi
+    if impact_transition_active && [[ "$IMPACT_TRANSITION_ACCOUNT" != "$account" ]]; then
+        IMPACT_STORAGE_ERROR="The transition note names the account $IMPACT_TRANSITION_ACCOUNT now (the backup: $account), so it is left alone."
+        return 2
+    fi
+    impact_split_list "${IMPACT_SHARING_RUN[TRANSITION_NOTE_TAKEN]:-}" taken
+    for folder in "${IMPACT_TRANSITION_FOLDERS[@]}"; do
+        current+="${current:+,}$folder"
+        if [[ "$change" == 'added' && "$folder" == "$target" ]]; then
+            continue
+        fi
+        result+=("$folder")
+    done
+    for folder in "${taken[@]}"; do
+        if impact_valid_abs_path "$folder" && ! impact_in_list "$folder" "${result[@]}"; then
+            result+=("$folder")
+        fi
+    done
+    for folder in "${result[@]}"; do
+        new+="${new:+,}$folder"
+    done
+    [[ "$new" != "$current" ]] || return 1
+    IMPACT_SHARING_NOTE_FOLDERS="$new"
+    IMPACT_SHARING_ACCOUNT="$account"
+    IMPACT_SHARING_UID="$uid"
+    return 0
+}
+
 # impact_sharing_unfinished_backups TARGET
 #   Prints the backup folders of earlier runs on the folder TARGET that did
 #   not finish (killed, interrupted or failed) and that no later run has
@@ -1032,8 +1191,13 @@ impact_sharing_walk() {
         # group, group rights or link count (hard links) already show a
         # deviation in their plain mode. "\(" and "\)" group find tests;
         # "!" means "not"; -perm -g=rw means "the group has at least rw".
+        # Picked out: another group; the group may not read and write; the
+        # owner may execute and the group may not; the group may execute
+        # and the owner may not (a data file that became executable); more
+        # than one name. (For a file with further ACL entries the group
+        # rights of the plain mode show the mask.)
         find_args+=(\( -type d -o -type f \( ! -group "$IMPACT_SHARING_GID" -o ! -perm -g=rw
-            -o \( -perm -u=x ! -perm -g=x \) -o -links +1 \) \))
+            -o \( -perm -u=x ! -perm -g=x \) -o \( -perm -g=x ! -perm -u=x \) -o -links +1 \) \))
     fi
     # -printf writes for each entry: type (d folder, f file, l link, ...),
     # device, inode, number of names (hard links), path; "\0" ends each
@@ -1122,6 +1286,21 @@ impact_sharing_walk() {
     fi
 
     if ((IMPACT_SHARING_APPLY == 1)); then
+        # The change of the transition note comes after the walk, so the
+        # note describes the tree: "added" once every entry was given the
+        # access entry, "removed" once it was taken away. A run that stops
+        # before this point leaves the note as it was; running the same
+        # command again finishes both. The backup folder of the run holds
+        # the change too (run.info), so --restore takes it back; it is
+        # created for the note alone when no entry had to change.
+        if ((status != 2)) && [[ -n "$IMPACT_SHARING_NOTE_CHANGE" ]]; then
+            if impact__sharing_open_backup &&
+                impact_sharing_note_write "$IMPACT_SHARING_ACCOUNT" "$IMPACT_SHARING_UID" "$IMPACT_SHARING_NOTE_FOLDERS"; then
+                IMPACT_SHARING_NOTE_DONE=1
+            else
+                impact__sharing_problem "$IMPACT_TRANSITION_FILE" "the transition note could not be written"
+            fi
+        fi
         IMPACT_SHARING_RUNNING=0
         if [[ -n "$IMPACT_SHARING_BACKUP" ]]; then
             if ((status == 2)); then
@@ -1151,17 +1330,25 @@ impact_sharing_walk() {
     return 0
 }
 
-# impact__sharing_why_text ARRAY_NAME
+# impact__sharing_why_text ARRAY_NAME [KIND]
 #   Internal: prints the reasons of one kind as plain words with counts.
+#   KIND is "file" for the reasons of files (the rights of a file are read,
+#   write and execute exactly where the owner may execute), else folders.
 impact__sharing_why_text() {
     local -n impact__why="$1"
-    local word text='' label
+    local word text='' label kind="${2:-folder}"
     for word in group setgid access default user; do
         [[ -v impact__why[$word] ]] || continue
         case "$word" in
             group) label='other group' ;;
             setgid) label='setgid missing' ;;
-            access) label='group may not read, write or enter' ;;
+            access)
+                if [[ "$kind" == 'file' ]]; then
+                    label='group rights wrong (read and write; execute exactly where the owner may)'
+                else
+                    label='group may not read, write or enter'
+                fi
+                ;;
             default) label='default ACL missing or different' ;;
             user) label='transition entry to change' ;;
         esac
@@ -1191,7 +1378,7 @@ impact_sharing_report() {
     fi
     text="$(impact__sharing_why_text IMPACT_SHARING_DIR_WHY)"
     impact_info "Folders that deviate from the rules: $(impact_sharing_number "${IMPACT_SHARING_COUNT[deviating_folders]}")${text:+ ($text)}."
-    text="$(impact__sharing_why_text IMPACT_SHARING_FILE_WHY)"
+    text="$(impact__sharing_why_text IMPACT_SHARING_FILE_WHY file)"
     impact_info "Files that deviate from the rules: $(impact_sharing_number "${IMPACT_SHARING_COUNT[deviating_files]}")${text:+ ($text)}."
     if ((IMPACT_SHARING_APPLY == 1)); then
         impact_info "Changed: $(impact_sharing_count "${IMPACT_SHARING_COUNT[changed_folders]}" folder folders) and $(impact_sharing_count "${IMPACT_SHARING_COUNT[changed_files]}" file files)."

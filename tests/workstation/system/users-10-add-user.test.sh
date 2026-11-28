@@ -14,7 +14,9 @@
 #   port of the range and no other port; the three key sources; adopting an
 #   existing account; protected accounts; symbolic links and foreign owners
 #   in a home folder; the option --uid; a run stopped by a signal while
-#   useradd runs leaves an account that a second run continues.
+#   useradd runs, or while the account record is written, leaves an
+#   account with its record that a second run continues; an account whose
+#   record cannot be written is named in the report and in the log.
 #
 # Who runs it
 #   tests/workstation/run-tests.sh system   (root, disposable system only)
@@ -24,9 +26,9 @@
 #
 # What it changes on the system
 #   The installed commands and their settings, test accounts, an SSH server
-#   process, stand-in programs "curl" and "useradd" in /usr/local/sbin for
-#   the GitHub test and the signal test (removed again), and the storage
-#   roots below /mnt/disk_a and /mnt/disk_b.
+#   process, stand-in programs "curl", "useradd" and "mv" in /usr/local/sbin
+#   for the GitHub test and the signal tests (removed again), and the
+#   storage roots below /mnt/disk_a and /mnt/disk_b.
 #
 # How to undo
 #   The file removes everything it created (suite_teardown).
@@ -62,7 +64,16 @@ FAKE_MARKER='# impact-test stand-in for curl'
 FAKE_USERADD=/usr/local/sbin/useradd
 FAKE_USERADD_MARKER='# impact-test stand-in for useradd'
 FAKE_USERADD_MODE=/run/impact-test-useradd.mode
+# Stand-in mv for the tests of the record write, and the mark that the
+# stand-in useradd sets so that only the next mv acts.
+FAKE_MV=/usr/local/sbin/mv
+FAKE_MV_MARKER='# impact-test stand-in for mv'
+FAKE_MV_MODE=/run/impact-test-mv.mode
+FAKE_MV_ARMED=/run/impact-test-mv.armed
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -71,19 +82,23 @@ suite_setup() {
     sys_sshd_start
     sys_setup
     local name
-    for name in alice alice2 carol dave erin1 erin2 bob frank gina henry ivan kate liam; do
+    for name in alice alice2 carol dave erin1 erin2 bob frank gina henry ivan kate liam mona nora; do
         sys_keypair "$name"
     done
     # A key of another type, for the refusal test.
     ssh-keygen -q -t rsa -b 2048 -N '' -C 'rsa@example-pc' -f "$TEST_SUITE_TMP/keys/rsa"
-    for name in "$ACC" bob carol dave erin-example frank gina hacker henry ivan julia-example u1alice kate liam; do
+    for name in "$ACC" bob carol dave erin-example frank gina hacker henry ivan julia-example u1alice kate liam mona nora; do
         sys_register_account "$name"
     done
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     remove_fake_curl
     remove_fake_useradd
+    remove_fake_mv
     rm -rf /srv/impact-test-target
     sys_clean_slate
 }
@@ -168,10 +183,15 @@ remove_fake_curl() {
 #   /usr/sbin/useradd and, when it created an account (not for "useradd
 #   -D"), sends a signal while it still runs, so the
 #   signal arrives while the command waits for useradd: MODE term-command
-#   sends TERM to the command (its parent process), as "kill <number>" from
-#   another window does; int-group sends INT to the whole process group of
-#   the command, as Ctrl+C on a terminal does (the command must run in a
-#   group of its own: setsid).
+#   sends TERM to the command, as "kill <number>" from another window does
+#   (the command is the topmost process above useradd whose program name
+#   is impact-add-user: useradd runs in a copy of the command, which
+#   ignores the signal; sudo and runuser above it carry the command's name
+#   only in their arguments); int-group sends INT to the whole process
+#   group of the command, as Ctrl+C on a terminal does (the command must
+#   run in a group of its own: setsid); arm-mv sends nothing and sets the mark
+#   $FAKE_MV_ARMED, so the stand-in mv (install_fake_mv) acts at the next
+#   mv, which is the rename of the account record.
 install_fake_useradd() {
     printf '%s\n' "$1" >"$FAKE_USERADD_MODE"
     cat >"$FAKE_USERADD" <<'END'
@@ -184,15 +204,68 @@ if [[ "${1:-}" == '-D' ]]; then
     exit 0
 fi
 case "$(cat /run/impact-test-useradd.mode 2>/dev/null)" in
-    term-command) kill -TERM "$PPID" ;;
+    term-command)
+        # Walk up from the parent while the program name of the process is
+        # impact-add-user ("/proc/<number>/comm" holds it: the name of the
+        # script, also in a copy of the shell); the last one found is the
+        # command.
+        pid="$PPID"
+        target=''
+        while ((pid > 1)) && [[ "$(cat "/proc/$pid/comm" 2>/dev/null)" == 'impact-add-user' ]]; do
+            target="$pid"
+            pid="$(ps -o ppid= -p "$pid" | tr -d ' ')"
+        done
+        kill -TERM "$target"
+        ;;
     # "ps -o pgid= -p N" prints the number of the process group of N; "tr"
     # drops the blanks around it. "kill -s INT -- -G" signals group G.
     int-group) kill -s INT -- "-$(ps -o pgid= -p "$$" | tr -d ' ')" ;;
+    arm-mv) : >/run/impact-test-mv.armed ;;
 esac
 sleep 0.3
 exit 0
 END
     chmod 755 "$FAKE_USERADD"
+}
+
+# install_fake_mv MODE
+#   Puts a stand-in "mv" first in the commands' PATH. Without the mark
+#   $FAKE_MV_ARMED it is the real /usr/bin/mv. With the mark (set by the
+#   stand-in useradd in mode arm-mv) it removes the mark and, for MODE
+#   int-group, sends INT to the whole process group of the command, as
+#   Ctrl+C on a terminal does, while the account record is being written,
+#   and then does its work; for MODE fail it does nothing and fails, as a
+#   rename on a full or broken disk does.
+install_fake_mv() {
+    printf '%s\n' "$1" >"$FAKE_MV_MODE"
+    cat >"$FAKE_MV" <<'END'
+#!/bin/bash
+# impact-test stand-in for mv
+if [[ -e /run/impact-test-mv.armed ]]; then
+    rm -f /run/impact-test-mv.armed
+    case "$(cat /run/impact-test-mv.mode 2>/dev/null)" in
+        int-group)
+            kill -s INT -- "-$(ps -o pgid= -p "$$" | tr -d ' ')"
+            sleep 0.3
+            ;;
+        fail)
+            echo "mv: cannot move: Input/output error (impact-test stand-in)" >&2
+            exit 1
+            ;;
+    esac
+fi
+exec /usr/bin/mv "$@"
+END
+    chmod 755 "$FAKE_MV"
+}
+
+# remove_fake_mv
+#   Removes the stand-in mv and its marks, when they are there.
+remove_fake_mv() {
+    if [[ -f "$FAKE_MV" ]] && grep -q -F -- "$FAKE_MV_MARKER" "$FAKE_MV"; then
+        rm -f -- "$FAKE_MV"
+    fi
+    rm -f -- "$FAKE_MV_MODE" "$FAKE_MV_ARMED"
 }
 
 # remove_fake_useradd
@@ -209,6 +282,7 @@ remove_fake_useradd() {
 #   the test that installed it, also when that test fails.
 teardown() {
     remove_fake_useradd
+    remove_fake_mv
 }
 
 # refused_without_change EXPECTED_CODE COMMAND...
@@ -803,6 +877,9 @@ test_a_signal_during_useradd_leaves_an_account_that_a_second_run_continues() {
         assert_file_contains "/opt/impact/admin/accounts/$name.conf" 'STATE=enrolling'
         assert_file_contains "/opt/impact/admin/accounts/$name.conf" "USER_NUMBER=$(id -u "$name")"
     done
+    # impact-list-users counts the two apart from the enrolled people.
+    run_cmd sys_as_admin impact-list-users
+    assert_matches "$RUN_OUTPUT" 'Summary: [0-9]+ enrolled, 2 enrolment not finished, [0-9]+ removed'
     # The printed undo line works for this state (dry run here; it ends
     # with 1 only because no Docker daemon answers in this file).
     run_cmd sys_as_admin impact-remove-user liam --dry-run
@@ -819,6 +896,70 @@ test_a_signal_during_useradd_leaves_an_account_that_a_second_run_continues() {
     run_cmd sys_ssh_key kate kate id -un
     assert_status 0
     assert_eq 'kate' "$RUN_OUTPUT"
+}
+
+# A Ctrl+C that arrives while the account record is written, right after
+# useradd (the stand-in mv sends INT to the process group of the command
+# during the rename of the record): every program of the record write
+# ignores it, the record is complete, and the command stops after the
+# step with exit code 130. The report and the log block name the new
+# account, no temporary file is left in the record folder, and the same
+# command run again continues the enrolment. (Before, the record write was
+# cut off: exit 1, "This step failed", no record, no log block.)
+test_a_signal_while_the_record_is_written_leaves_the_record_and_a_log_block() {
+    install_fake_useradd arm-mv
+    install_fake_mv int-group
+    run_cmd sys_as_admin setsid --wait "$ADD" mona --key-file "$(pub mona)" --fingerprint "$(print_of mona)"
+    remove_fake_mv
+    remove_fake_useradd
+    assert_status 130
+    assert_output_contains 'was interrupted (signal INT)'
+    assert_output_not_contains 'This step failed'
+    assert_output_contains 'These steps had already run:'
+    assert_output_contains "  + Create the account 'mona'"
+    assert_output_not_contains 'may have finished'
+    assert_output_contains ': sudo impact-remove-user mona'
+    assert_success getent passwd mona
+    assert_file_contains /opt/impact/admin/accounts/mona.conf 'STATE=enrolling'
+    assert_eq '' "$(find /opt/impact/admin/accounts -name '.impact-tmp.*')" "temporary files left in the record folder"
+    local block
+    block="$(awk '/^==== /{b=""} {b=b $0 "\n"} /^command: impact-add-user mona /{f=1} f && /^$/{print b; f=0}' "$LOG_FILE")"
+    assert_contains "$block" 'result:  FAILED with exit code 130'
+    assert_contains "$block" "  + Create the account 'mona'"
+    run_cmd sys_as_admin "$ADD" mona --key-file "$(pub mona)" --fingerprint "$(print_of mona)"
+    assert_status 0
+    assert_output_contains 'this run continues the enrolment'
+    assert_file_contains /opt/impact/admin/accounts/mona.conf 'STATE=enrolled'
+}
+
+# useradd works and the record cannot be written (the stand-in mv fails, as
+# on a full disk): the command stops with exit code 1 and names the new
+# account in "These steps had already run" and in the log, with its undo
+# line (userdel) and the way on (--existing), and it leaves no temporary
+# file. The way on works.
+test_an_account_whose_record_cannot_be_written_is_reported_and_logged() {
+    install_fake_useradd arm-mv
+    install_fake_mv fail
+    run_cmd sys_as_admin "$ADD" nora --key-file "$(pub nora)" --fingerprint "$(print_of nora)"
+    remove_fake_mv
+    remove_fake_useradd
+    assert_status 1
+    assert_output_contains "The account 'nora' was created, and its record /opt/impact/admin/accounts/nora.conf could not be written"
+    assert_output_contains 'Input/output error (impact-test stand-in)'
+    assert_output_contains 'These steps had already run:'
+    assert_output_contains "  + Create the account 'nora' (home folder /home/nora, user number $(id -u nora)); its record"
+    assert_output_contains 'How to undo them:'
+    assert_output_contains 'sudo userdel --remove nora'
+    assert_output_contains 'with --existing added'
+    assert_missing /opt/impact/admin/accounts/nora.conf
+    assert_eq '' "$(find /opt/impact/admin/accounts -name '.impact-tmp.*')" "temporary files left in the record folder"
+    local block
+    block="$(awk '/^==== /{b=""} {b=b $0 "\n"} /^command: impact-add-user nora /{f=1} f && /^$/{print b; f=0}' "$LOG_FILE")"
+    assert_contains "$block" 'result:  FAILED with exit code 1'
+    assert_contains "$block" "  + Create the account 'nora'"
+    run_cmd sys_as_admin "$ADD" nora --existing --key-file "$(pub nora)" --fingerprint "$(print_of nora)"
+    assert_status 0
+    assert_file_contains /opt/impact/admin/accounts/nora.conf 'STATE=enrolled'
 }
 
 # One key pair belongs to one person: the key of an enrolled colleague is

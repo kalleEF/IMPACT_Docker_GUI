@@ -83,6 +83,12 @@
 #   Continue: run the same impact-add-user command again (without
 #   --existing); it checks every part and does the missing steps. Or close
 #   the account: sudo impact-remove-user <account>
+#   A Ctrl+C, a closed window or a request to end that comes while the
+#   account or its record is being written takes effect after both. When
+#   the record itself cannot be written (for example a full disk), the
+#   command names the new account in its report and in the log, with two
+#   ways on: the same command again with --existing added, or
+#   sudo userdel --remove <account> (the account has no key yet).
 #
 # Exit codes
 #   0 done, or nothing to do; 1 a check or a step failed, or the fingerprint
@@ -438,16 +444,27 @@ check_repository_folder() {
 #   "enrolling". A run that stops after this step (an error, Ctrl+C, a
 #   closed window) leaves an account that a second run of the same command
 #   continues, and that impact-remove-user can close. The main flow holds
-#   the signals around this step (impact_signals_hold), and useradd ignores
-#   them while it writes the account files (impact_run_uninterrupted): a
-#   Ctrl+C during useradd therefore takes effect after the record is
-#   written, never between the two.
+#   the signals around this step (impact_signals_hold), and useradd and
+#   every program of the record write ignore them while they run
+#   (impact_run_uninterrupted): a Ctrl+C, a closed window or a request to
+#   end that comes during useradd or the record write takes effect after
+#   both, never between the two. Only "kill -9" or a failed record write
+#   (for example a full disk) can leave the account without its record;
+#   the main flow then names the account in its report and in the log.
 create_account() {
     local -a options=(--create-home --shell /bin/bash --user-group)
     if [[ -n "$UID_WANTED" ]]; then
         options+=(--uid "$UID_WANTED")
     fi
-    impact_run_uninterrupted useradd "${options[@]}" -- "$ACCOUNT" &&
+    impact_run_uninterrupted create_account_and_record "${options[@]}"
+}
+
+# create_account_and_record USERADD_OPTIONS...
+#   The work of create_account: useradd with the given options, then the
+#   account record with the state "enrolling". It runs inside
+#   impact_run_uninterrupted, in a copy of the shell.
+create_account_and_record() {
+    useradd "$@" -- "$ACCOUNT" &&
         impact_account_record_write "$ACCOUNT" "$GITHUB" enrolling
 }
 
@@ -631,8 +648,16 @@ if [[ "$MODE" == 'new' ]]; then
         if ! impact_is_dry_run && impact_account_exists "$ACCOUNT"; then
             # useradd worked and the record could not be written (for
             # example a full disk): the account exists without a record.
-            impact_die "$IMPACT_EXIT_FAILED" "The account '$ACCOUNT' was created, and its record $(impact_account_record_file "$ACCOUNT") could not be written (see the line above)." \
-                "Fix the cause named above, then run the same command again with --existing added; it continues the enrolment of this account. Or remove the new account (it has no key and no files yet): sudo userdel --remove $ACCOUNT"
+            # It goes into "What changed" (so the report of the stopped
+            # run and the log block name it) with its undo line.
+            impact_changed "Create the account '$ACCOUNT' (home folder $HOME_DIR, user number $(impact_account_uid "$ACCOUNT" || printf '?')); its record $(impact_account_record_file "$ACCOUNT") could not be written"
+            impact_undo "Remove the new account again (it has no key, no record and no files of the person yet): sudo userdel --remove $ACCOUNT"
+            held_text=''
+            if [[ -n "$IMPACT__HELD_SIGNAL" ]]; then
+                held_text=" A signal ($IMPACT__HELD_SIGNAL) also arrived during this step; the command stops here."
+            fi
+            impact_die "$IMPACT_EXIT_FAILED" "The account '$ACCOUNT' was created, and its record $(impact_account_record_file "$ACCOUNT") could not be written (the message of the tool is above).$held_text" \
+                "Fix the cause named above, then run the same command again with --existing added; it continues the enrolment of this account. Or remove the new account with the line under \"How to undo them\"."
         fi
         impact_die "$IMPACT_EXIT_FAILED" "The account '$ACCOUNT' could not be created and noted." "Read the message of useradd above."
     fi
@@ -745,5 +770,8 @@ if impact_is_dry_run; then
     impact_say "A real run prints here the text to send to $GITHUB."
 else
     impact_say "Send this text to $GITHUB (add the workstation address first):"
-    impact_users_colleague_text "$ACCOUNT" "$GITHUB" "$KEY_PRINT"
+    # The working copies that the repository folder already holds (a person
+    # who is brought back keeps them); the text names them.
+    mapfile -t REPOSITORY_NAMES < <(impact_users_repository_names "$ACCOUNT" "$REPO_DIR")
+    impact_users_colleague_text "$ACCOUNT" "$GITHUB" "$KEY_PRINT" "${REPOSITORY_NAMES[@]}"
 fi

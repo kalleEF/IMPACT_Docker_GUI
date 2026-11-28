@@ -44,6 +44,10 @@ reach the machine as command options and through the settings file `/etc/impact/
         keys/<account>/            received and removed public keys
         acl-backups/               saved access rights (impact-share-folder)
         state/                     backup archives (impact-export-state)
+        transition.conf            the transition note: the old shared account that keeps
+                                   access to the storage during the switch-over, and where
+        github_known_hosts.before-<time>   an older file of GitHub's host keys that a run
+                                   of impact-workstation-setup replaced (its undo line)
 /usr/local/bin/impact-*            links to /opt/impact/bin, so "sudo impact-check" works
 
 /etc/impact/impact.conf            site settings, readable by all (the GUI reads them too)
@@ -75,7 +79,8 @@ Two groups matter:
 
 The storage folders carry the "setgid" bit (new entries inherit the group) and a default access
 control list (ACL: extra access entries next to owner, group and mode), so a file that one
-colleague creates can be changed by every other member.
+colleague creates can be changed by every other member. A file gets read and write for the
+group, and execute only where its owner may execute it; a data file never becomes executable.
 
 ## Installation
 
@@ -160,9 +165,12 @@ you close anything. Note the number of the group it prints: a rebuilt workstatio
 `sudo impact-workstation-setup --port-max 8850`; its "How to undo" is the one command that sets
 the previous values again (`sudo impact-workstation-setup --port-max 8830`), which also writes
 the SSH rules for them. When there were no SSH rules before the run (an earlier run removed them
-with `--remove-ssh-rules`), the line that removes them again follows after that command. If a
-run is ended by force during the SSH step, the next run puts the previous rules back first and
-repeats the change with all checks.
+with `--remove-ssh-rules`), the line that removes them again follows after that command; the
+same holds for the line about GitHub's host keys (it removes a file that the run created, or
+puts back an older file that the run kept in `/opt/impact/admin`). The undo lines of the first
+run also remove the folders that the run created above `MODEL_DIR` (for example `/srv/impact`),
+while they are empty. If a run is ended by force during the SSH step, the next run puts the
+previous rules back first and repeats the change with all checks.
 
 **4. Register the model.** This writes `/srv/impact/models/Example-Model/model.conf`, an empty
 `extras/` folder, and the folders `outputs` and `inputs/synthpop` on the storage root with the
@@ -195,6 +203,13 @@ sudo impact-share-folder /mnt/disk_a/shared/Example --dry-run
 sudo impact-share-folder /mnt/disk_a/shared/Example
 ```
 
+During a switch-over from version 2.0, the old shared account keeps write access with
+`--transition-user <account>`. The run notes the folder in `/opt/impact/admin/transition.conf`;
+while it is noted, every later run on it, also `--repair`, gives the entries it changes the same
+access entry, so files that colleagues move in stay writable for the containers of version 2.0.
+`impact-check` reads the note too: a colleague's login key that is also in the old shared account
+is then expected. `--remove-transition-user <account>` ends it.
+
 **5. Enrol the colleague.** At the first REMOTE start the GUI shows Alice her public key and
 its fingerprint (a short code such as `SHA256:...` that identifies the key). She sends both to
 you. The GitHub name `alice-example` would also work as a Linux name; this example chooses the
@@ -216,15 +231,20 @@ another account is refused. The key login of an account with a locked password n
 `impact-check` report it when it is off. Without `--fingerprint` it shows the fingerprint and asks you to
 compare it with the one Alice sent. With `--github` the command takes the key from
 `https://github.com/alice-example.keys`, the list of public keys that GitHub shows for an
-account.
+account. When a removed person is brought back (`--existing`), the text for the person names
+the working copies that stayed in the repository folder; for a new account it says that the
+list of repositories is empty at first.
 
 If the command stops after it has created the account (an error, Ctrl+C, a closed window), the
 account record says "enrolment not finished"; `impact-list-users` and `impact-check` show it,
 and `impact-key` refuses the account until then. Run the same `impact-add-user` command again:
 it checks every part and does the missing steps. Or close the account with
-`sudo impact-remove-user alice`. A Ctrl+C that comes while the account is being created takes
-effect right after the account and its record are written, so the one never exists without the
-other.
+`sudo impact-remove-user alice`. A Ctrl+C, a closed window or a request to end that comes while
+the account or its record is being written takes effect right after both are written. Only a
+record that cannot be written at all (for example on a full disk) or `kill -9` can leave the
+account without its record. In the first case the command names the new account in its report
+and in the log, with two ways on: the same command again with `--existing` added, or
+`sudo userdel --remove alice` (the account has no key yet).
 
 **6. Give Alice her first working copy.** Alice presses "Add repository" in the GUI, which runs
 `impact-get-repo Example-Model` in her account. You can do the same for her:
@@ -256,11 +276,11 @@ sudo impact-check
 | `impact-check` | administrator | Health check in 15 numbered blocks with a summary; reads only, prints no secret, runs also before the installation; `--mask` hides addresses and host names. |
 | `impact-add-user <GitHub name>` | administrator | Enrols a colleague: account with locked password, groups, login key, repository folder, SSH rules confirmed. |
 | `impact-key list\|add\|replace\|remove <account>` | administrator | Shows and manages the login keys of a person with their fingerprints. |
-| `impact-list-users` | administrator | Lists the enrolled people with numbers, groups, keys and last login. |
+| `impact-list-users` | administrator | Lists the enrolled people with numbers, groups, keys and last login; an enrolment that is not finished is counted on its own. |
 | `impact-remove-user <account>` | administrator | Closes the account of a person who leaves (expired, keys moved away, groups, sessions, containers, lingering, cron and at jobs) and keeps its number; `--delete` deletes it. |
 | `impact-add-model <model> <GitHub address>` | administrator | Registers a model with its `model.conf`, `extras/` and storage folders. |
 | `impact-check-model <model>` | administrator | Checks the model file, the extras (names, rights, files over 50 MB) and the extras rule in every working copy. |
-| `impact-share-folder <folder>` | administrator | Gives existing content on the shared storage the group rules, with a backup of the previous rights; `--repair`, `--restore`. |
+| `impact-share-folder <folder>` | administrator | Gives existing content on the shared storage the group rules, with a backup of the previous rights; `--repair`, `--restore`; `--transition-user` and `--remove-transition-user` for the switch-over. |
 | `impact-give-repo <account> <model>` | administrator | Makes a working copy of a model for a person (runs `impact-get-repo` as that person). |
 | `impact-export-state` | administrator | Writes the backup archive for a rebuild (settings, accounts with numbers, keys, host keys, models with extras). The archive is secret. |
 | `impact-clean-images` | administrator | Lists the Docker images of the GUI that nobody needs any more; `--remove` removes them after a question. |
@@ -273,9 +293,10 @@ developer's computer.
 Exit codes of all commands: 0 done or nothing to do; 1 a check or step failed; 2 wrong usage;
 3 the workstation is not prepared (settings file missing or invalid); 4 the target exists or the
 request conflicts with the current state; 5 no access (for example GitHub refused the key);
-6 network problem; 129, 130 and 143 the command was stopped by a signal (a closed session,
-Ctrl+C, a request to end). `impact-check` uses 0 for all OK, 1 for at least one WARN and 2 for
-at least one FAIL. The two commands for colleagues end with one line for the GUI:
+6 network problem; 129, 130, 141 and 143 the command was stopped by a signal (a closed session,
+Ctrl+C, a closed output channel such as the end of `| head`, a request to end); its log block
+then says "interrupted by signal" with the name of the signal. `impact-check` uses 0 for all
+OK, 1 for at least one WARN and 2 for at least one FAIL. The two commands for colleagues end with one line for the GUI:
 `IMPACT_RESULT status=<ok|error> code=<exit code> path=<path> reason=<one word>`.
 
 ## The settings file

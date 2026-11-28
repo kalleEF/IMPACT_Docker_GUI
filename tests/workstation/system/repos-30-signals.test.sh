@@ -53,6 +53,9 @@ MODEL=Hang-Model
 PORT=2299
 COPY=/home/alice/Repositories/Hang-Model
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -87,6 +90,9 @@ time.sleep(1800)
     printf '%s\n' "$!" >"$TEST_SUITE_TMP/listener.pid"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     if [[ -f "$TEST_SUITE_TMP/listener.pid" ]]; then
         kill "$(cat -- "$TEST_SUITE_TMP/listener.pid")" 2>/dev/null || true

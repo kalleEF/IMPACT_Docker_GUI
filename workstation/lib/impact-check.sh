@@ -1886,9 +1886,25 @@ impact_check_block_accounts() {
 #   (by its fingerprint) that more than one of the accounts has: whoever
 #   holds the private key can log in to each of them. The keys are read
 #   with the rights of each person.
+#   During the transition (the transition note of impact-share-folder names
+#   folders), the keys of colleagues are also in the old shared account,
+#   because version 2.0 logs in there. A key that one person's account and
+#   the transition account share is therefore expected and gets an
+#   information line, without a line "What to do": removing it from the old
+#   account would cut the person off from version 2.0. A key that two
+#   personal accounts share stays a warning at all times.
 impact_check__shared_keys() {
-    local account home text print
+    local account home text print transition='' others
     local -A owners=()
+    if impact_transition_note_load; then
+        if impact_transition_active; then
+            transition="$IMPACT_TRANSITION_ACCOUNT"
+            impact_check_info "Transition: the account $transition keeps access to ${IMPACT_TRANSITION_FOLDERS[*]} (transition note $IMPACT_TRANSITION_FILE, last changed $IMPACT_TRANSITION_CHANGED)."
+        fi
+    else
+        impact_check_warn "$IMPACT_TRANSITION_ERROR" \
+            "Look at the note (sudo cat $IMPACT_TRANSITION_FILE). impact-share-folder writes it with --transition-user and --remove-transition-user."
+    fi
     for account in "$@"; do
         home="$(impact_account_home "$account" 2>/dev/null)" || continue
         impact_valid_abs_path "$home" || continue
@@ -1904,10 +1920,20 @@ impact_check__shared_keys() {
         done < <(ssh-keygen -l -E sha256 -f /dev/stdin <<<"$text" 2>/dev/null | awk '{ print $2 }')
     done
     for print in "${!owners[@]}"; do
-        if [[ "${owners[$print]}" == *' '* ]]; then
-            impact_check_warn "The login key $print belongs to more than one account: ${owners[$print]}. One key pair belongs to one person; whoever holds this key can log in to each of these accounts." \
-                "Ask whose key it is, and remove it from the other accounts: sudo impact-key remove <account> --fingerprint $print"
+        [[ "${owners[$print]}" == *' '* ]] || continue
+        if [[ -n "$transition" && " ${owners[$print]} " == *" $transition "* ]]; then
+            # The owners without the transition account: "${text// x / }"
+            # replaces every " x " in the text.
+            others=" ${owners[$print]} "
+            others="${others// $transition / }"
+            others="$(impact_trim "$others")"
+            if [[ "$others" != *' '* ]]; then
+                impact_check_info "The login key $print of $others is also a login key of the transition account $transition. That is expected while the transition runs: version 2.0 logs in to $transition with it. When the old way of version 2.0 is closed at the end of the switch-over, the keys of colleagues are taken out of $transition."
+                continue
+            fi
         fi
+        impact_check_warn "The login key $print belongs to more than one account: ${owners[$print]}. One key pair belongs to one person; whoever holds this key can log in to each of these accounts." \
+            "Ask whose key it is, and remove it from the other accounts: sudo impact-key remove <account> --fingerprint $print"
     done
 }
 

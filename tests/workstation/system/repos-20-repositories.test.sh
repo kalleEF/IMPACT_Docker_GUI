@@ -66,6 +66,9 @@ KNOWN_HOSTS=/etc/impact/github_known_hosts
 HOSTILE_MARK=/tmp/impact-test-hostile-repos
 ALICE_COPY=/home/alice/Repositories/Example-Model
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     rm -f -- "$HOSTILE_MARK"
@@ -111,6 +114,9 @@ suite_setup() {
     sys_install_key gitsrv alice
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     rm -f -- "$HOSTILE_MARK"
     sys_clean_slate

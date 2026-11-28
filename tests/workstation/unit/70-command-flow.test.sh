@@ -610,7 +610,10 @@ test_held_signals_take_effect_after_the_step_and_its_undo_line() {
     make_command holds <<'END'
 impact_parse_args 'dry-run' '' '' "$@"
 impact_signals_hold
-impact_do "Make the first change" impact_run_uninterrupted bash -c 'kill -TERM "$PPID"; kill -TERM "$$"; sleep 0.3; echo "program finished"'
+# The program gets the number of the command as its first argument ("$$"
+# of the command), so the signal reaches the command whatever process lies
+# between the two.
+impact_do "Make the first change" impact_run_uninterrupted bash -c 'kill -TERM "$1"; kill -TERM "$$"; sleep 0.3; echo "program finished"' _ "$$"
 impact_undo "Undo the first change: sudo undo-it"
 impact_signals_release
 impact_do "Make the second change" true
@@ -624,6 +627,36 @@ END
     assert_output_contains '  + Make the first change'
     assert_output_contains 'How to undo them:'
     assert_output_contains 'Undo the first change: sudo undo-it'
+    assert_output_not_contains 'may have finished'
+    assert_output_not_contains 'Make the second change'
+}
+
+# impact_run_uninterrupted also runs a shell function, and every program
+# that the function starts, also through a pipe, ignores the signals: here
+# the function itself and a program in a pipe send TERM to the command and
+# to themselves, and both finish their work (as the account record write of
+# impact-add-user does). The command stops at impact_signals_release.
+test_a_held_function_and_its_programs_finish_their_work() {
+    make_command holds-a-function <<'END'
+impact_parse_args 'dry-run' '' '' "$@"
+work() {
+    kill -TERM "$1"
+    kill -TERM "$BASHPID"
+    printf 'piped\n' | bash -c 'kill -TERM "$$"; sleep 0.2; cat; echo "program in the pipe finished"'
+    echo "function finished"
+}
+impact_signals_hold
+impact_do "Make the first change" impact_run_uninterrupted work "$$"
+impact_signals_release
+impact_do "Make the second change" true
+impact_summary
+END
+    run_cmd "$TEST_TMP/holds-a-function"
+    assert_status 143
+    assert_output_contains 'piped'
+    assert_output_contains 'program in the pipe finished'
+    assert_output_contains 'function finished'
+    assert_output_contains '  + Make the first change'
     assert_output_not_contains 'may have finished'
     assert_output_not_contains 'Make the second change'
 }
@@ -676,6 +709,61 @@ END
     assert_output_contains '  ? Make the change'
     assert_output_not_contains 'message of the tool'
     assert_matches "$(tail -n 1 <<<"$RUN_OUTPUT")" '^IMPACT_RESULT status=error code=143 path= reason=interrupted$'
+}
+
+# A closed output channel (the reader "head" ends after two lines): the
+# next line the command writes brings the signal PIPE. The command
+# then ends like after Ctrl+C: exit code 141, the line "was interrupted
+# (signal PIPE ...)" and the steps that had already run on the error
+# channel, and the step after it does not run. With both channels in the
+# closed pipe, nothing can be printed, and the exit code is still 141.
+# (Before, bash ended at once and its end-of-command work saw the code 0
+# of the last command, so the log said "ok".)
+test_a_closed_output_channel_ends_the_command_with_code_141() {
+    make_command chatty <<'END'
+impact_parse_args 'dry-run' '' '' "$@"
+echo "first line"
+impact_do "Make the first change" true
+# Time for the reader to end after the two lines.
+sleep 1
+echo "a line for a reader that has gone"
+impact_do "Make the second change" true
+impact_summary
+END
+    local status=''
+    # "${PIPESTATUS[0]}" is the exit code of the first command of the pipe.
+    # "{ ...; } || true" keeps the test going although the pipe fails.
+    { "$TEST_TMP/chatty" 2>"$TEST_TMP/chatty.err" | head -n 2 >"$TEST_TMP/chatty.out"; status="${PIPESTATUS[0]}"; } || true
+    assert_eq 141 "$status" "exit code after the reader of the output ended"
+    assert_eq $'first line\n  + Make the first change' "$(cat "$TEST_TMP/chatty.out")"
+    assert_file_contains "$TEST_TMP/chatty.err" 'was interrupted (signal PIPE: the program that read its output, or the terminal, has gone)'
+    assert_file_contains "$TEST_TMP/chatty.err" 'These steps had already run:'
+    assert_file_contains "$TEST_TMP/chatty.err" '  + Make the first change'
+    assert_file_not_contains "$TEST_TMP/chatty.err" 'Make the second change'
+    status=''
+    { "$TEST_TMP/chatty" 2>&1 | head -n 1 >/dev/null; status="${PIPESTATUS[0]}"; } || true
+    assert_eq 141 "$status" "exit code when both channels lead into the closed pipe"
+}
+
+# A signal while no channel can be written (every channel of the command,
+# also its own copies of them, leads to /dev/full, where every write fails,
+# as after a closed terminal): the message "was interrupted" cannot be
+# printed, and the command still ends with 128 plus the signal number (129
+# for HUP), so the log can tell an interruption from a failed step.
+# (Before, the failed message ended the command with exit code 1.)
+test_a_signal_without_writable_channels_keeps_its_exit_code() {
+    make_command hangs-up <<'END'
+impact_parse_args 'dry-run' '' '' "$@"
+exec {IMPACT__OUT}>/dev/full {IMPACT__ERR}>/dev/full
+exec >/dev/full 2>&1
+kill -HUP "$$"
+sleep 0.2
+echo "not reached" >"$1"
+END
+    local status=0
+    "$TEST_TMP/hangs-up" "$TEST_TMP/reached" || status=$?
+    assert_eq 129 "$status" "exit code after HUP with no writable channel"
+    assert_missing "$TEST_TMP/reached"
 }
 
 # A question that --yes does not answer (the command sets IMPACT_ASSUME_YES

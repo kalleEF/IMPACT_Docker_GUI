@@ -56,6 +56,9 @@ MEMBER_PASSWORD='Member-Test-Pass-37'
 # The folders whose state the tests compare before and after a run.
 WATCHED=(/etc/impact /opt/impact /srv/impact /etc/ssh/sshd_config.d /usr/local/bin /mnt/disk_a /mnt/disk_b)
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -73,6 +76,9 @@ suite_setup() {
     sys_effective_ssh "$MEMBER" >"$TEST_SUITE_TMP/member-before"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     sys_clean_slate
 }

@@ -38,6 +38,9 @@
 # shellcheck source=../lib/testlib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/testlib.sh"
 
+# setup
+#   Runs before every test of this file, in the same process: loads the
+#   library of the working copy into the test.
 setup() {
     load_library
     # shellcheck source=../../../workstation/lib/impact-users.sh
@@ -279,8 +282,15 @@ test_texts_for_the_colleague_and_the_administrator() {
     assert_contains "$text" 'Enrolled key:        SHA256:abc'
     assert_contains "$text" 'enter alice in the field "workstation account"'
     assert_contains "$text" 'Questions: Alice Example (alice@example.org)'
+    assert_contains "$text" 'The list of'$'\n''repositories is empty at first'
     text="$(impact_users_colleague_text alice-example Alice-Example 'SHA256:abc')"
     assert_not_contains "$text" 'workstation account"'
+    # A person who is brought back keeps the working copies: the text names
+    # them and never says that the list is empty.
+    text="$(impact_users_colleague_text alice alice-example 'SHA256:abc' Example-Model Other-Model)"
+    assert_contains "$text" 'Your working'$'\n''copies on the workstation are kept'
+    assert_contains "$text" 'again: Example-Model, Other-Model.'
+    assert_not_contains "$text" 'empty at first'
     assert_contains "$(impact_users_docker_statement)" 'same power as root'
 }
 

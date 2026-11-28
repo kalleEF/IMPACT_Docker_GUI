@@ -66,6 +66,9 @@ DOCKER_LOG=/run/impact-test-docker.log
 ID_ALICE="$(printf 'a1%.0s' {1..32})"
 ID_OLGA="$(printf 'b2%.0s' {1..32})"
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -89,6 +92,9 @@ suite_setup() {
     sys_effective_ssh "$SYS_ADMIN" >"$TEST_SUITE_TMP/admin-ssh-before"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     pkill -f 'http.server 8787' 2>/dev/null || true
     remove_fake_docker
@@ -372,6 +378,26 @@ test_removal_switches_off_work_without_login_and_further_key_files() {
     assert_contains "$removal_output" 'account-removed-'
 }
 
+# The tokens of AuthorizedKeysFile (sshd_config(5)): %h, %u, %U (the user
+# number) and %% (one "%"). A file named with %U outside the home folder is
+# found, so impact-remove-user can name it. (Before, %U was left as it was,
+# and such a file was never named.)
+test_further_key_files_know_the_tokens_of_sshd() {
+    local dropin=/etc/ssh/sshd_config.d/05-impact-test-keys.conf uid output
+    uid="$(id -u paula-example)"
+    load_library
+    # shellcheck source=../../../workstation/lib/impact-users.sh
+    source "$WORKSTATION_DIR/lib/impact-users.sh"
+    printf 'AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/impact-test-keys/%%U /etc/ssh/impact-test-keys/%%%%U-%%u\n' >"$dropin"
+    # "|| true": the file of the test settings goes again in every case,
+    # so the next tests see the normal SSH settings.
+    output="$(impact_users_further_key_files paula-example /home/paula-example 2>&1)" || true
+    rm -f -- "$dropin"
+    assert_contains "$output" "/etc/ssh/impact-test-keys/$uid"
+    assert_contains "$output" '/etc/ssh/impact-test-keys/%U-paula-example'
+    assert_not_contains "$output" '/home/paula-example/.ssh/authorized_keys'
+}
+
 # Dry run changes nothing and ends no session.
 test_dry_run_changes_nothing_and_ends_no_session() {
     start_session m1
@@ -502,14 +528,27 @@ test_a_removed_account_needs_the_way_back() {
     refused_without_change 4 sys_as_admin /usr/local/bin/impact-key add "$ACC" --key-file "$(pub m1)" --fingerprint "$(print_of m1)"
 }
 
-# The printed way back works.
+# The printed way back works. The text for the colleague matches the kept
+# home folder: the working copies in the repository folder stay, and the
+# text names them (and not the unfinished or hidden folders next to them)
+# and never says that the list of repositories is empty.
 test_the_printed_way_back_works() {
-    local line count=0
+    local line count=0 repos
+    repos="$(getent passwd "$ACC" | cut -d: -f6)/Repositories"
+    runuser -u "$ACC" -- mkdir -p "$repos/Example-Model" "$repos/Other-Model" "$repos/Third-Model.partial" "$repos/.hidden" ||
+        fail "the working copies of the removed person cannot be made"
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         count=$((count + 1))
         run_printed_line "$line"
         assert_status 0
+        if ((count == 1)); then
+            assert_output_contains 'copies on the workstation are kept, and the list of repositories shows them'
+            assert_output_contains 'again: Example-Model, Other-Model.'
+            assert_output_not_contains 'empty at first'
+            assert_output_not_contains 'Third-Model'
+            assert_output_not_contains '.hidden'
+        fi
     done <"$TEST_SUITE_TMP/way-back"
     assert_eq 2 "$count" "number of printed lines (one per saved key)"
     assert_eq "$(cat "$TEST_SUITE_TMP/uid")" "$(id -u "$ACC")" "user number after the way back"
@@ -601,6 +640,9 @@ test_after_delete_nothing_to_do_and_the_way_back_gives_the_old_number() {
     assert_contains "$line" "--uid $(cat "$TEST_SUITE_TMP/uid")"
     run_printed_line "$line"
     assert_status 0
+    # The home folder was deleted with the account: a new, empty one.
+    assert_output_contains 'repositories is empty at first'
+    assert_output_not_contains 'copies on the workstation are kept'
     assert_eq "$(cat "$TEST_SUITE_TMP/uid")" "$(id -u "$ACC")" "user number of the account made again"
     assert_eq "$ACC" "$(stat -c '%U' "$SYS_ROOT_A/Example-Model/outputs/analysis_1/table.csv")" "owner of the file on the storage"
     run_cmd sys_ssh_key "$ACC" m1 id -un

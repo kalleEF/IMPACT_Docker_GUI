@@ -86,12 +86,18 @@ TEST_HOST='ws-check-host'
 WATCHED=(/etc /opt/impact /srv /usr/local/bin /usr/local/sbin /home /mnt/disk_a /mnt/disk_b)
 EXCLUDES=(--exclude /home/user --exclude /home/ubuntu --exclude /etc/ld.so.cache)
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     remove_test_programs
     sys_storage_up
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     remove_test_programs
     sys_clean_slate
@@ -864,6 +870,52 @@ test_unfinished_enrolment_is_one_warning_with_the_way_on() {
     assert_block_not_contains 6 'no members of docker and cannot start containers: quin'
     RUN_OUTPUT="$second_output"
     assert_block_contains 7 'WARNING: The enrolment of pat is not finished (impact-add-user stopped early). The account is a member of docker (root rights on this machine) and has no confirmed SSH restriction. It has login keys, so it can log in.'
+}
+
+# Block 7 and the transition (switch-over from version 2.0): the old
+# shared account (here oldshr) holds the login key of a colleague, as the
+# GUI 2.0 left it. (1) Without a transition note this is a warning with the
+# line "impact-key remove". (2) While the transition note of
+# impact-share-folder names a folder, it is an information line that names
+# the end of the transition and no impact-key line: removing the key from
+# the old account would cut the colleague off from version 2.0. (3) A key
+# that two personal accounts share stays a warning, also then.
+test_keys_shared_with_the_transition_account_are_expected_during_the_transition() {
+    local print bob_home first second third
+    print="$(ssh-keygen -l -E sha256 -f "$(sys_key_path "$ALICE").pub" | awk '{ print $2 }')"
+    sys_account_add oldshr
+    sys_install_key oldshr "$ALICE"
+    run_check_unchanged
+    first="$RUN_OUTPUT"
+    load_library
+    # shellcheck source=../../../workstation/lib/impact-sharing.sh
+    source "$WORKSTATION_DIR/lib/impact-sharing.sh"
+    impact_sharing_note_write oldshr "$(id -u oldshr)" "$SYS_ROOT_A/Example" || fail "the transition note could not be written"
+    run_check_unchanged
+    second="$RUN_OUTPUT"
+    bob_home="$(getent passwd "$BOB" | cut -d: -f6)"
+    cp -p -- "$bob_home/.ssh/authorized_keys" "$TEST_TMP/bob-keys"
+    cat -- "$(sys_key_path "$ALICE").pub" >>"$bob_home/.ssh/authorized_keys"
+    run_check_unchanged
+    third="$RUN_OUTPUT"
+    # The next tests start without these changes, whatever the results.
+    cp -p -- "$TEST_TMP/bob-keys" "$bob_home/.ssh/authorized_keys"
+    rm -f -- "$IMPACT_TRANSITION_FILE"
+    sys_account_del oldshr
+    RUN_OUTPUT="$first"
+    assert_block_contains 7 "WARNING: The login key $print belongs to more than one account:"
+    assert_block_contains 7 "sudo impact-key remove <account> --fingerprint $print"
+    assert_block_not_contains 7 'Transition: the account'
+    RUN_OUTPUT="$second"
+    assert_complete_report
+    assert_block_contains 7 "Transition: the account oldshr keeps access to $SYS_ROOT_A/Example (transition note $IMPACT_TRANSITION_FILE"
+    assert_block_contains 7 "The login key $print of $ALICE is also a login key of the transition account oldshr. That is expected while the transition runs"
+    assert_block_contains 7 'When the old way of version 2.0 is closed at the end of the switch-over'
+    assert_block_not_contains 7 "WARNING: The login key $print"
+    assert_block_not_contains 7 "--fingerprint $print"
+    RUN_OUTPUT="$third"
+    assert_block_contains 7 "WARNING: The login key $print belongs to more than one account:"
+    assert_block_contains 7 "sudo impact-key remove <account> --fingerprint $print"
 }
 
 # A storage root that members cannot enter: block 10 warns with the exact

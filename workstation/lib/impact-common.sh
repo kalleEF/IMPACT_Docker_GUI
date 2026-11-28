@@ -156,6 +156,9 @@ readonly IMPACT_KEYS_DIR='/opt/impact/admin/keys'
 readonly IMPACT_ACCOUNTS_DIR='/opt/impact/admin/accounts'
 readonly IMPACT_ACL_BACKUP_DIR='/opt/impact/admin/acl-backups'
 readonly IMPACT_STATE_DIR='/opt/impact/admin/state'
+# The transition note of impact-share-folder: the old shared account that
+# keeps access to the storage during the switch-over, and for which folders.
+readonly IMPACT_TRANSITION_FILE='/opt/impact/admin/transition.conf'
 readonly IMPACT_SSHD_CONFIG='/etc/ssh/sshd_config'
 readonly IMPACT_SSH_RULES_DIR='/etc/ssh/sshd_config.d'
 readonly IMPACT_SSH_RULES_FILE='/etc/ssh/sshd_config.d/60-impact.conf'
@@ -280,31 +283,67 @@ impact_init() {
 }
 
 # impact__install_signal_traps
-#   Internal: installs the handlers for the three signals that end a
+#   Internal: installs the handlers for the four signals that end a
 #   command. INT is Ctrl+C, TERM a polite request to end, HUP a closed
-#   terminal (for example a closed SSH window). After a signal the command
-#   ends with the usual code 128 plus the signal number, and the EXIT
-#   handler still runs. impact_init and impact_signals_release call it.
+#   terminal (for example a closed SSH window), PIPE a closed output
+#   channel (the program that read the output, for example "head", has
+#   ended, or the terminal is gone). After a signal the command ends with
+#   the usual code 128 plus the signal number (129 HUP, 130 INT, 141 PIPE,
+#   143 TERM), and the EXIT handler still runs: it reports what was changed
+#   and writes the log block. Without the handler for PIPE, bash would end
+#   at once and the EXIT handler would see the code of the last command
+#   (often 0), so the log would say "ok". impact_init and
+#   impact_signals_release call it.
 impact__install_signal_traps() {
     trap 'impact__on_signal INT 130' INT
     trap 'impact__on_signal TERM 143' TERM
     trap 'impact__on_signal HUP 129' HUP
+    trap 'impact__on_signal PIPE 141' PIPE
 }
 
 # impact__on_signal NAME EXIT_CODE
 #   Internal: reacts to Ctrl+C and similar signals. It prints one line and
 #   ends the command; the EXIT handler then cleans up and reports what was
-#   changed up to that moment.
+#   changed up to that moment. First it ignores PIPE: the channels may be
+#   gone (a closed terminal, a reader that ended), and a write to them must
+#   neither end the clean-up nor change the exit code. "|| true" accepts a
+#   failed write for the same reason; the exit code stays 128 plus the
+#   signal number in every case.
 impact__on_signal() {
-    printf '\nERROR: %s was interrupted (signal %s).\n' "$IMPACT_CMD" "$1" >&"${IMPACT__ERR:-2}"
+    trap '' PIPE
+    local why=''
+    if [[ "$1" == 'PIPE' ]]; then
+        why=': the program that read its output, or the terminal, has gone'
+    fi
+    if [[ -n "$IMPACT__ERR" ]]; then
+        # "{ ...; } 2>/dev/null" hides the complaint of printf about a
+        # failed write; the message itself goes to the command's own copy
+        # of the error channel.
+        { printf '\nERROR: %s was interrupted (signal %s%s).\n' "$IMPACT_CMD" "$1" "$why" >&"$IMPACT__ERR"; } 2>/dev/null || true
+    else
+        printf '\nERROR: %s was interrupted (signal %s%s).\n' "$IMPACT_CMD" "$1" "$why" >&2 || true
+    fi
     exit "$2"
+}
+
+# impact__signal_name EXIT_CODE
+#   Internal: prints the name of the signal that belongs to an exit code
+#   of 128 plus a signal number (HUP, INT, PIPE, TERM), or nothing.
+impact__signal_name() {
+    case "$1" in
+        129) printf 'HUP' ;;
+        130) printf 'INT' ;;
+        141) printf 'PIPE' ;;
+        143) printf 'TERM' ;;
+    esac
 }
 
 # impact_signals_hold
 #   Starts a short part of a command that a signal must not cut in two, for
 #   example "create the account and write its record". From now on Ctrl+C
-#   (INT), a closed terminal (HUP) and a request to end (TERM) are only
-#   noted; impact_signals_release lets a noted signal take effect, so the
+#   (INT), a closed terminal (HUP), a request to end (TERM) and a closed
+#   output channel (PIPE) are only noted; impact_signals_release lets a
+#   noted signal take effect, so the
 #   command stops at a point where its report ("What changed", "How to
 #   undo") is true. Keep the part short: a person who presses Ctrl+C waits
 #   until it ends. A program that runs inside the part and must not be cut
@@ -323,6 +362,7 @@ impact_signals_hold() {
     trap 'impact__note_signal INT 130' INT
     trap 'impact__note_signal TERM 143' TERM
     trap 'impact__note_signal HUP 129' HUP
+    trap 'impact__note_signal PIPE 141' PIPE
 }
 
 # impact__note_signal NAME EXIT_CODE
@@ -350,21 +390,40 @@ impact_signals_release() {
     fi
 }
 
-# impact_run_uninterrupted PROGRAM [ARGUMENTS...]
-#   Runs a program that Ctrl+C, a closed terminal or a request to end must
-#   not stop halfway, for example useradd, which writes several account
-#   files one after the other. The program ignores these three signals
-#   (trap '' means "ignore"; a program keeps ignored signals when "exec"
-#   starts it). Use it inside impact_signals_hold, so the command itself
-#   notes the signal and stops after the step. PROGRAM must be a program,
-#   not a shell function. Use it only for programs that end on their own
-#   within seconds.
-#   Result: the exit code of the program.
+# impact_run_uninterrupted PROGRAM_OR_FUNCTION [ARGUMENTS...]
+#   Runs a program, or a shell function with every program it starts, so
+#   that Ctrl+C, a closed terminal, a request to end or a closed output
+#   channel cannot stop it halfway. Example: useradd, which writes several
+#   account files one after the other, followed by the account record,
+#   which is written by several small programs (mktemp, cat, chmod, mv).
+#   The part runs in a copy of the shell ("( ... )") that ignores the
+#   signals INT, TERM, HUP and PIPE: trap '' means "ignore", and every
+#   program started from there, also through a pipe "|", keeps ignoring
+#   them. (A signal the command catches, as impact_init arranges, is reset
+#   to its normal effect in every program the command starts; only an
+#   ignored signal is passed on. That is why the copy is needed.) With PIPE
+#   ignored, a write to a closed output channel fails with an error instead
+#   of ending the program.
+#   Use it inside impact_signals_hold, so the command itself notes the
+#   signal and stops after the step. Use it only for work that ends on its
+#   own within seconds: a hanging program can then only be ended with
+#   "kill -9".
+#   A function that runs this way runs in the copy: variables it sets and
+#   temporary files it registers (impact_mktemp_file) are gone when it
+#   ends, so it must remove its own files when it fails
+#   (impact_write_file_atomic does). A program replaces the copy ("exec"),
+#   so it runs as a direct child of the command, as it would without the
+#   protection. "declare -F NAME" succeeds when NAME is a shell function.
+#   Result: the exit code of the program or function.
 #   Example: impact_run_uninterrupted useradd --create-home -- alice
 impact_run_uninterrupted() {
     (
-        trap '' INT TERM HUP
-        exec "$@"
+        trap '' INT TERM HUP PIPE
+        if declare -F -- "$1" >/dev/null; then
+            "$@"
+        else
+            exec "$@"
+        fi
     )
 }
 
@@ -387,7 +446,11 @@ impact__on_exit() {
     # "$?" is the exit code of the last command; it must be read first.
     local code=$?
     # Remove the handlers so that nothing here can start them a second time.
+    # PIPE is ignored from now on: a write to a closed channel then fails
+    # with an error, and the clean-up, the log block and the exit code stay
+    # complete.
     trap - EXIT INT TERM HUP
+    trap '' PIPE
     # "set +e" switches off "stop at the first error": the clean-up must
     # continue even when one of its steps fails.
     set +e
@@ -577,7 +640,7 @@ impact__print_result_line() {
             4) reason='exists' ;;
             5) reason='no_access' ;;
             6) reason='network' ;;
-            130 | 143 | 129) reason='interrupted' ;;
+            129 | 130 | 141 | 143) reason='interrupted' ;;
             *) reason='failed' ;;
         esac
     fi
@@ -1568,6 +1631,8 @@ impact__write_log() {
         else
             result='ok, nothing had to be changed'
         fi
+    elif [[ -n "$(impact__signal_name "$code")" ]]; then
+        result="FAILED with exit code $code (interrupted by signal $(impact__signal_name "$code")); the steps listed below ran before it stopped"
     else
         result="FAILED with exit code $code; the steps listed below ran before it stopped"
     fi
@@ -1805,8 +1870,15 @@ impact_mask_output_start() {
     exec 3>&1 4>&2
     # "> >(command)" is process substitution: the output goes into a
     # command that runs next to the script. "$!" is the process number of
-    # that command.
-    exec > >(impact_mask_text) 2>&1
+    # that command. The filter ignores Ctrl+C (INT), a request to end
+    # (TERM) and a closed terminal (HUP): the terminal sends Ctrl+C to every
+    # program of the command, and a filter that ended at once would swallow
+    # the last lines, among them "was interrupted" and the summary. It ends
+    # when the command has closed its way into the filter.
+    exec > >(
+        trap '' INT TERM HUP
+        impact_mask_text
+    ) 2>&1
     IMPACT__MASK_PID=$!
     # The command's own channels (impact_init) lead into the filter from
     # now on, so the end-of-command messages are masked as well.

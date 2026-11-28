@@ -131,8 +131,9 @@ Some cases cannot be made with the real programs alone. The commands search prog
 `/usr/local/sbin`, then in `/usr/local/bin`, so a system test may put a small stand-in there
 and removes it again at its end: `curl` answers the questions to GitHub from local files
 (users-10), `useradd` runs the real `/usr/sbin/useradd` and then sends a signal while the
-command still waits for it (users-10), and `docker` and `dockerd` answer with fixed lists or
-versions (check-10, users-30, 20-setup).
+command still waits for it (users-10), `mv` sends Ctrl+C or fails while the account record is
+being written (users-10), and `docker` and `dockerd` answer with fixed lists or versions
+(check-10, users-30, 20-setup).
 A stand-in proves how a command treats an answer; it proves nothing about the real program.
 
 A signal is sent to the whole process group of a command (`kill -s TERM -- -<group>`), as a
@@ -140,6 +141,12 @@ closed SSH session does, after `setsid` gave the command a group of its own. Ctr
 comes from a terminal: repos-30 starts `impact-give-repo` on a pseudo terminal (a terminal
 made by a small `python3` program) and types the byte that Ctrl+C sends, so the terminal
 signals every program of the command at once, as it does for a person.
+
+A closed output channel is the fourth way a command can be stopped: when the program that reads
+its output ends early (`impact-add-model ... | head`), the next line the command writes brings
+the signal PIPE. unit/70 and 30-library send the output into `head` and check the exit code
+141, the report on the error channel and the log block. A channel that cannot be written at
+all is played by `/dev/full`, where every write fails (unit/70).
 
 ## Shared test cases of the settings file
 
@@ -160,7 +167,9 @@ case. A new rule gets a new case in these files first.
 The repository is public and must not hold values of a real installation (account and host
 names, paths of the storage disks). `unit/90-delivery.test.sh` searches every file for them.
 The values themselves are kept outside the repository: the variable `IMPACT_SITE_VALUES_FILE`
-names a file with one value per line. Without that variable the test is reported as skipped.
+names a file with one value per line. Without that variable the test is reported as skipped,
+and the runner prints a warning after its summary line, so a run without the values is never
+taken for a complete one.
 
 ```
 IMPACT_SITE_VALUES_FILE=/path/outside/the/repository/site-values.txt bash tests/workstation/run-tests.sh unit --filter 90-delivery

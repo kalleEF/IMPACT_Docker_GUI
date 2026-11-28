@@ -169,6 +169,9 @@ PASSED=0
 FAILED=0
 SKIPPED=0
 FAILED_NAMES=()
+# 1 when the check for forbidden site values (unit/90-delivery) was skipped
+# in this run; the runner then prints a warning after the summary.
+SITE_CHECK_SKIPPED=0
 
 # list_tests FILE
 #   Prints the names of the test functions of a test file, in the order in
@@ -272,6 +275,9 @@ run_file() {
             77)
                 SKIPPED=$((SKIPPED + 1))
                 printf 'SKIP  %s :: %s (%s)\n' "$short" "$test_name" "$(grep -m 1 '^SKIP: ' "$output_file" | cut -c7-)"
+                if [[ "$test_name" == 'test_no_site_values_in_any_file' ]]; then
+                    SITE_CHECK_SKIPPED=1
+                fi
                 ;;
             *)
                 FAILED=$((FAILED + 1))
@@ -360,6 +366,12 @@ case "$LEVEL" in
         ;;
     *) ;;
 esac
+if ((SITE_CHECK_SKIPPED == 1)); then
+    # The repository is public: this check keeps the values of a real
+    # installation out of it. Without the file of values it cannot run,
+    # and a run without it proves nothing about them.
+    printf '\nWARNING: the check for forbidden site values was skipped (IMPACT_SITE_VALUES_FILE is not set). This run does not prove that the files hold no value of a real installation; run it once with the file of values before a delivery.\n'
+fi
 if ((${#FAILED_NAMES[@]} > 0)); then
     printf '\nFailed tests:\n'
     printf '  %s\n' "${FAILED_NAMES[@]}"

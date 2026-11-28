@@ -43,6 +43,9 @@ REMOVE=/usr/local/bin/impact-remove-user
 ACC='alice-example'
 OTHER='olga-example'
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     local image
     # A stand-in docker of another test file must not be mistaken for the
@@ -78,6 +81,9 @@ suite_setup() {
     docker create --name impact-test-created --label "impact.account=$ACC" "$image" sleep 100000 >/dev/null
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     remove_test_containers
     sys_clean_slate

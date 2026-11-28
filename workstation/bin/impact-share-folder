@@ -11,7 +11,8 @@
 #              "default ACL" makes new entries group-writable whatever the
 #              creating account's own default (its "umask") says;
 #     files:   group = the shared group, the group may read and write, and
-#              execute where the file is executable.
+#              execute exactly where the owner may execute the file (a data
+#              file never becomes executable for the group).
 #   The owner and the rights of all others never change.
 #   An ACL (access control list) is a list of extra access entries next to
 #   the usual owner, group and mode of a file.
@@ -27,7 +28,7 @@
 # Usage
 #   sudo impact-share-folder <folder> [--dry-run]
 #   sudo impact-share-folder <folder> --repair [--dry-run]
-#   sudo impact-share-folder <folder> --transition-user <account> [--dry-run]
+#   sudo impact-share-folder <folder> --transition-user <account> [--repair] [--dry-run]
 #   sudo impact-share-folder <folder> --remove-transition-user <account> [--dry-run]
 #   sudo impact-share-folder --restore <backup folder> [--dry-run]
 #
@@ -59,10 +60,13 @@
 #   --repair     the quick way for a tree that was converted before: reads
 #                the ACL of every folder, and of the files whose plain mode
 #                already shows a deviation (other group, group may not read
-#                and write, owner may execute and group may not, more than
-#                one name). It finds files that were moved in with their
-#                old rights. A file whose only deviation lies inside its
-#                ACL is found by the full run (without --repair).
+#                and write, owner may execute and group may not, group may
+#                execute and owner may not, more than one name). It finds
+#                files that were moved in with their old rights. A file
+#                whose only deviation lies inside its ACL is found by the
+#                full run (without --repair). On a folder of the transition
+#                note it gives the entries it changes the access entry of
+#                the transition account (see "During the switch-over").
 #                Copies count as well: "cp" and "rsync" give the new file
 #                at most the group rights of the source (a file with mode
 #                644 arrives with "group may read"), whatever the default
@@ -71,13 +75,34 @@
 #   --transition-user <account>
 #                also give this account (for example the old shared account
 #                of version 2.0) read and write access to every entry and,
-#                through the default ACL, to every new entry
+#                through the default ACL, to every new entry; the folder
+#                goes onto the transition note (see "During the
+#                switch-over"). With --repair: the entries that --repair
+#                changes get the access entry
 #   --remove-transition-user <account>
 #                take that access entry away again (end of the transition)
+#                and take the folder off the transition note. Not together
+#                with --repair
 #   --restore <backup folder>
 #                put back the rights saved by an earlier run (see "How to
 #                undo")
 #   --help       show this text
+#
+# During the switch-over
+#   The run with --transition-user notes the folder and the account in
+#   /opt/impact/admin/transition.conf (root only), once its walk has ended.
+#   While the folder is on that note, every later run on it or on a folder
+#   inside it, also --repair without a transition option, gives every entry
+#   it changes the same access entry. So a file or folder that a colleague
+#   moves in stays writable for the containers of version 2.0 after
+#   "sudo impact-share-folder <folder> --repair". The run with
+#   --remove-transition-user takes the folder off the note; later runs then
+#   give no such entry. impact-check reads the note as well (block 7).
+#   The command refuses (exit code 4): a second transition account while
+#   the note names another one; --remove-transition-user for a folder
+#   inside a noted folder (end the transition of the noted folder); a run
+#   without a transition option on a folder that holds noted folders deeper
+#   inside (run it on those folders).
 #
 # Which folders are accepted
 #   A folder inside one of the storage roots (SHARED_ROOTS), after every
@@ -96,12 +121,15 @@
 #   group, group rights, setgid (folders), ACL and default ACL (folders).
 #   A backup folder /opt/impact/admin/acl-backups/<time>_<folder>/ (root
 #   only) with run.info and the previous rights in part-*.facl.gz.
+#   With --transition-user and --remove-transition-user: the transition
+#   note /opt/impact/admin/transition.conf (root only).
 #   One block in /opt/impact/admin/log/impact-admin.log.
 #
 # How to undo
 #   sudo impact-share-folder --restore /opt/impact/admin/acl-backups/<backup folder>
 #   It puts back owner, group, mode and ACL of every saved entry that has
-#   not changed in another way since. With several runs on the same folder,
+#   not changed in another way since, and the transition note as it was
+#   before that run. With several runs on the same folder,
 #   restore the newest backup first. The command prints the exact lines.
 #   After runs that were stopped early (Ctrl+C, kill), the run that
 #   completes the work lists its own backup and the backups of those runs,
@@ -131,7 +159,8 @@
 # Exit codes
 #   0 done or nothing to do; 1 single entries could not be changed, or the
 #   walk reported problems; 2 wrong usage or a folder that is not accepted;
-#   3 the workstation is not prepared; 4 another impact-share-folder runs.
+#   3 the workstation is not prepared; 4 another impact-share-folder runs,
+#   or the request conflicts with the transition note.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -209,8 +238,8 @@ fi
 if impact_opt_given transition-user && impact_opt_given remove-transition-user; then
     impact_die_usage "Give either --transition-user or --remove-transition-user, not both."
 fi
-if impact_opt_given repair && { impact_opt_given transition-user || impact_opt_given remove-transition-user; }; then
-    impact_die_usage "--repair cannot be combined with a transition option: its quick test cannot see access entries of single accounts. Run without --repair; that run reads the ACL of every entry."
+if impact_opt_given repair && impact_opt_given remove-transition-user; then
+    impact_die_usage "--repair cannot be combined with --remove-transition-user: its quick test cannot see the access entries of single accounts, so it would leave most of them in place. Run without --repair; that run reads the ACL of every entry."
 fi
 
 # -----------------------------------------------------------------------------
@@ -298,6 +327,111 @@ fi
 IMPACT_SHARING_TARGET="$IMPACT_STORAGE_PATH"
 IMPACT_SHARING_ROOT="$IMPACT_STORAGE_ROOT"
 
+# -----------------------------------------------------------------------------
+# The transition note (see "During the switch-over" above)
+# -----------------------------------------------------------------------------
+
+# transition_account_as_noted
+#   For a run that takes the transition account from the note: the account
+#   must still exist with the user number that the note names, so the
+#   access entry never goes to another account that got the name or the
+#   number later. Stops the command (exit code 4) otherwise. Sets
+#   IMPACT_SHARING_UID.
+transition_account_as_noted() {
+    local number=''
+    number="$(impact_account_uid "$IMPACT_TRANSITION_ACCOUNT" 2>/dev/null)" || number=''
+    if [[ "$number" != "$IMPACT_TRANSITION_UID" ]]; then
+        local now='does not exist any more'
+        if [[ -n "$number" ]]; then
+            now="has the user number $number now"
+        fi
+        impact_die "$IMPACT_EXIT_CONFLICT" "The transition note $IMPACT_TRANSITION_FILE names the account $IMPACT_TRANSITION_ACCOUNT with the user number $IMPACT_TRANSITION_UID, and that account $now. Nothing was changed: the access entry is never given to another account." \
+            "Look at the account (getent passwd $IMPACT_TRANSITION_ACCOUNT) and at the note (sudo cat $IMPACT_TRANSITION_FILE). When the transition is over, take the folders off the note with --remove-transition-user while the account still exists."
+    fi
+    IMPACT_SHARING_UID="$number"
+}
+
+# warn_about_entries_without_note
+#   For a run without a transition account: when the folder itself gives a
+#   person's account an access entry that new entries inherit (an entry in
+#   its ACL and in its default ACL), that may be a transition from before
+#   the note existed. The run does not guess; it says what it sees.
+warn_about_entries_without_note() {
+    local key number name
+    impact__acl_read "$IMPACT_SHARING_TARGET" || return 0
+    for key in "${!IMPACT__ACL[@]}"; do
+        # Keys look like "user:1001" (ACL) and "default:user:1001" (default ACL).
+        [[ "$key" =~ ^user:([0-9]+)$ ]] || continue
+        number="${BASH_REMATCH[1]}"
+        [[ -v IMPACT__ACL[default:user:$number] ]] || continue
+        ((number >= 1000)) || continue
+        name="$(impact_account_by_uid "$number" 2>/dev/null)" || name="number $number"
+        impact_warn "$IMPACT_SHARING_TARGET gives the account $name an access entry that new entries inherit, and the transition note names no folder here. This run gives the entries it changes no such entry. If $name is the transition account (the old shared account of version 2.0), run instead: sudo impact-share-folder $IMPACT_SHARING_TARGET --transition-user $name"
+    done
+}
+
+# decide_transition
+#   Decides from the options and the transition note which access entry of
+#   a transition account this run gives or takes away, and which change of
+#   the note it makes when its walk ends (IMPACT_SHARING_NOTE_CHANGE).
+#   Stops the command with exit code 4 for a request that conflicts with
+#   the note.
+decide_transition() {
+    local noted=''
+    local -a below=()
+    noted="$(impact_transition_folder_for "$IMPACT_SHARING_TARGET")" || noted=''
+    mapfile -t below < <(impact_transition_folders_below "$IMPACT_SHARING_TARGET")
+    case "$IMPACT_SHARING_STATE" in
+        present)
+            IMPACT_SHARING_SOURCE='option'
+            if impact_transition_active && [[ "$IMPACT_TRANSITION_ACCOUNT" != "$IMPACT_SHARING_ACCOUNT" ]]; then
+                impact_die "$IMPACT_EXIT_CONFLICT" "The transition note $IMPACT_TRANSITION_FILE names the account $IMPACT_TRANSITION_ACCOUNT (folders: ${IMPACT_TRANSITION_FOLDERS[*]}). One account at a time keeps access during the transition. Nothing was changed." \
+                    "Check the name. To change the account, end its transition first, for each folder of the note: sudo impact-share-folder <folder> --remove-transition-user $IMPACT_TRANSITION_ACCOUNT"
+            fi
+            if impact_transition_active && [[ "$IMPACT_TRANSITION_UID" != "$IMPACT_SHARING_UID" ]]; then
+                transition_account_as_noted
+            fi
+            if [[ -z "$noted" ]]; then
+                IMPACT_SHARING_NOTE_CHANGE='added'
+                impact_sharing_note_plan added "$IMPACT_SHARING_TARGET"
+            fi
+            ;;
+        absent)
+            IMPACT_SHARING_SOURCE='option'
+            if impact_transition_active && [[ "$IMPACT_TRANSITION_ACCOUNT" == "$IMPACT_SHARING_ACCOUNT" ]]; then
+                if [[ -n "$noted" && "$noted" != "$IMPACT_SHARING_TARGET" ]]; then
+                    impact_die "$IMPACT_EXIT_CONFLICT" "$IMPACT_SHARING_TARGET lies inside $noted, which keeps the access entry of $IMPACT_SHARING_ACCOUNT during the transition (transition note $IMPACT_TRANSITION_FILE). Later runs on $noted would give the entries here the access entry again. Nothing was changed." \
+                        "End the transition for the whole folder: sudo impact-share-folder $noted --remove-transition-user $IMPACT_SHARING_ACCOUNT"
+                fi
+                if [[ -n "$noted" ]] || ((${#below[@]} > 0)); then
+                    IMPACT_SHARING_NOTE_CHANGE='removed'
+                    impact_sharing_note_plan removed "$IMPACT_SHARING_TARGET"
+                fi
+            fi
+            ;;
+        *)
+            if [[ -n "$noted" ]]; then
+                IMPACT_SHARING_ACCOUNT="$IMPACT_TRANSITION_ACCOUNT"
+                transition_account_as_noted
+                IMPACT_SHARING_STATE='present'
+                IMPACT_SHARING_SOURCE='note'
+                IMPACT_SHARING_NOTED_FOLDER="$noted"
+            elif ((${#below[@]} > 0)); then
+                impact_die "$IMPACT_EXIT_CONFLICT" "Inside $IMPACT_SHARING_TARGET these folders keep the access entry of $IMPACT_TRANSITION_ACCOUNT during the transition (transition note $IMPACT_TRANSITION_FILE): ${below[*]}. A run on $IMPACT_SHARING_TARGET would give the entries it changes there no access entry. Nothing was changed." \
+                    "Run the command on each of these folders, and on the other folders inside $IMPACT_SHARING_TARGET one by one. Or put the whole folder in the transition: sudo impact-share-folder $IMPACT_SHARING_TARGET --transition-user $IMPACT_TRANSITION_ACCOUNT"
+            fi
+            ;;
+    esac
+}
+
+IMPACT_SHARING_NOTED_FOLDER=''   # the noted folder that holds the target (runs that use the note)
+if ! impact_transition_note_load; then
+    impact_die "$IMPACT_EXIT_FAILED" "$IMPACT_TRANSITION_ERROR" "Look at the note: sudo cat $IMPACT_TRANSITION_FILE"
+fi
+if ((RESTORE_MODE == 0)); then
+    decide_transition
+fi
+
 # Only one impact-share-folder at a time (no lock in a dry run). Other IMPACT
 # commands use other locks and are not held up by a long walk.
 impact_lock share-folder
@@ -314,10 +448,22 @@ if [[ "$TARGET_TEXT" != "$IMPACT_SHARING_TARGET" ]]; then
     impact_info "The path you gave, $(impact_display "$TARGET_TEXT"), leads there through a symbolic link."
 fi
 impact_ok "Shared group: $GROUP (number $GID_NUMBER)."
-if [[ "$IMPACT_SHARING_STATE" == 'present' ]]; then
+if [[ "$IMPACT_SHARING_SOURCE" == 'note' ]]; then
+    impact_info "Transition account: $IMPACT_SHARING_ACCOUNT (number $IMPACT_SHARING_UID), from the transition note ($IMPACT_SHARING_NOTED_FOLDER, last changed $IMPACT_TRANSITION_CHANGED): every entry that this run changes gets its read and write access entry."
+elif [[ "$IMPACT_SHARING_STATE" == 'present' ]]; then
     impact_info "Transition account: $IMPACT_SHARING_ACCOUNT (number $IMPACT_SHARING_UID) gets read and write access on every entry."
 elif [[ "$IMPACT_SHARING_STATE" == 'absent' ]]; then
     impact_info "Transition account: the access entry of $IMPACT_SHARING_ACCOUNT (number $IMPACT_SHARING_UID) is taken away from every entry."
+fi
+if [[ "$IMPACT_SHARING_STATE" == 'present' ]] && ((IMPACT_SHARING_QUICK == 1)); then
+    impact_info "With --repair, the access entry goes to the entries that the quick test picks out and that are changed. An entry whose only deviation is a missing access entry is found by the full run (without --repair)."
+fi
+case "$IMPACT_SHARING_NOTE_CHANGE" in
+    added) impact_info "When the walk has ended, $IMPACT_SHARING_TARGET goes onto the transition note $IMPACT_TRANSITION_FILE: later runs on it, also --repair, give every entry they change the access entry of $IMPACT_SHARING_ACCOUNT, until --remove-transition-user." ;;
+    removed) impact_info "When the walk has ended, $IMPACT_SHARING_TARGET comes off the transition note $IMPACT_TRANSITION_FILE: later runs give no access entry of $IMPACT_SHARING_ACCOUNT here." ;;
+esac
+if ((RESTORE_MODE == 0)) && [[ -z "$IMPACT_SHARING_STATE" ]]; then
+    warn_about_entries_without_note
 fi
 
 # Folders above the target that members cannot enter.
@@ -395,7 +541,37 @@ if ((RESTORE_MODE == 1)); then
     fi
     if ((DONE_COUNT > 0)); then
         impact_changed "Put back the saved rights of $(impact_sharing_count "$DONE_COUNT" entry entries) below $IMPACT_SHARING_TARGET from $BACKUP_FOLDER"
-        impact_undo "Apply the shared rules again: sudo impact-share-folder $IMPACT_SHARING_TARGET"
+    fi
+    # The transition note: a run that changed it gets it back as well.
+    NOTE_BACK=0
+    NOTE_STATUS=0
+    impact_sharing_note_restore_plan || NOTE_STATUS=$?
+    case "$NOTE_STATUS" in
+        0)
+            if impact_do "Put the transition note $IMPACT_TRANSITION_FILE back as it was before that run (folders in the transition: ${IMPACT_SHARING_NOTE_FOLDERS:-none})" \
+                impact_sharing_note_write "$IMPACT_SHARING_ACCOUNT" "$IMPACT_SHARING_UID" "$IMPACT_SHARING_NOTE_FOLDERS"; then
+                NOTE_BACK=1
+            else
+                WORK_STATUS=1
+            fi
+            ;;
+        2) impact_warn "$IMPACT_STORAGE_ERROR" ;;
+        *)
+            if [[ -n "${IMPACT_SHARING_RUN[TRANSITION_NOTE]:-}" ]]; then
+                impact_ok "The transition note is as it was before that run."
+            fi
+            ;;
+    esac
+    if ((DONE_COUNT > 0 || NOTE_BACK == 1)); then
+        # The run of the backup again, with its transition option.
+        AGAIN="sudo impact-share-folder $IMPACT_SHARING_TARGET"
+        if [[ "${IMPACT_SHARING_RUN[TRANSITION_SOURCE]:-}" == 'option' ]]; then
+            case "${IMPACT_SHARING_RUN[TRANSITION_STATE]:-}" in
+                present) AGAIN+=" --transition-user ${IMPACT_SHARING_RUN[TRANSITION_ACCOUNT]}" ;;
+                absent) AGAIN+=" --remove-transition-user ${IMPACT_SHARING_RUN[TRANSITION_ACCOUNT]}" ;;
+            esac
+        fi
+        impact_undo "Apply the shared rules again: $AGAIN"
     fi
 else
     impact_step "Shared rules below $IMPACT_SHARING_TARGET"
@@ -422,13 +598,32 @@ else
         CHANGED_FILES="${IMPACT_SHARING_COUNT[deviating_files]}"
         WHERE="a new folder in $IMPACT_ACL_BACKUP_DIR"
     fi
+    # The change of the transition note: planned (dry run) or written.
+    NOTE_TEXT=''
+    case "$IMPACT_SHARING_NOTE_CHANGE" in
+        added) NOTE_TEXT="Note $IMPACT_SHARING_TARGET in the transition note $IMPACT_TRANSITION_FILE: the account $IMPACT_SHARING_ACCOUNT keeps its access entry there, and later runs, also --repair, give it to every entry they change" ;;
+        removed) NOTE_TEXT="Take $IMPACT_SHARING_TARGET off the transition note $IMPACT_TRANSITION_FILE: later runs give the account $IMPACT_SHARING_ACCOUNT no access entry there" ;;
+    esac
+    NOTE_SHOWN=0
+    if [[ -n "$NOTE_TEXT" ]] && ((IMPACT_SHARING_APPLY == 0 || IMPACT_SHARING_NOTE_DONE == 1)); then
+        NOTE_SHOWN=1
+    fi
     if ((CHANGED_FOLDERS + CHANGED_FILES > 0)); then
         impact_changed "Apply the shared rules to $(impact_sharing_count "$CHANGED_FOLDERS" folder folders) and $(impact_sharing_count "$CHANGED_FILES" file files) below $IMPACT_SHARING_TARGET (previous rights saved in $WHERE)"
+    fi
+    if ((NOTE_SHOWN == 1)); then
+        impact_changed "$NOTE_TEXT"
+    fi
+    UNDO_WHAT='the previous rights'
+    if ((NOTE_SHOWN == 1)); then
+        UNDO_WHAT='the previous rights and the transition note as it was'
+    fi
+    if ((CHANGED_FOLDERS + CHANGED_FILES > 0 || NOTE_SHOWN == 1)); then
         if ((IMPACT_SHARING_APPLY == 1)); then
-            impact_undo "Put the previous rights back: sudo impact-share-folder --restore $IMPACT_SHARING_BACKUP"
+            impact_undo "Put $UNDO_WHAT back: sudo impact-share-folder --restore $IMPACT_SHARING_BACKUP"
             impact_log_note "backup: $IMPACT_SHARING_BACKUP"
         else
-            impact_undo "Put the previous rights back: sudo impact-share-folder --restore <the backup folder that the real run names>"
+            impact_undo "Put $UNDO_WHAT back: sudo impact-share-folder --restore <the backup folder that the real run names>"
         fi
         # The earlier unfinished runs come next, newest first.
         impact_sharing_undo_earlier

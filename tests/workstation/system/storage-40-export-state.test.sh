@@ -49,6 +49,9 @@ EXPORT=/usr/local/bin/impact-export-state
 STATE=/opt/impact/admin/state
 MODEL=/srv/impact/models/Example-Model
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -79,6 +82,9 @@ suite_setup() {
     install -m 640 -o root -g "$SYS_GROUP" -- "$TEST_SUITE_TMP/table.csv" "$MODEL/extras/data/table.csv"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     sys_clean_slate
 }

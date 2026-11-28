@@ -44,6 +44,9 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/testlib.sh"
 # it, and "oldshared" stands for the account that everybody used before.
 LOG_FILE=/opt/impact/admin/log/impact-admin.log
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -56,6 +59,9 @@ suite_setup() {
     sys_account_add oldshared
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     if mountpoint -q "$SYS_ROOT_A/mounted" 2>/dev/null; then
         umount "$SYS_ROOT_A/mounted"
@@ -781,9 +787,44 @@ test_log_names_the_step_that_ran_at_a_signal() {
     local block
     block="$(last_log_block)"
     assert_contains "$block" 'command: signal-test'
-    assert_contains "$block" 'result:  FAILED with exit code 143'
+    assert_contains "$block" 'result:  FAILED with exit code 143 (interrupted by signal TERM)'
     assert_contains "$block" 'interrupted during (may have finished):'
     assert_contains "$block" '  ? Create the folder for the signal test'
+}
+
+# The reader of the output ends early ("| head"): the signal PIPE stops the
+# command like Ctrl+C. The log block says "FAILED with exit code 141
+# (interrupted by signal PIPE)" and lists the change that had run, and the
+# change after it does not run. (Before, the block said "ok" or "ok,
+# nothing had to be changed".)
+test_log_records_a_closed_output_channel_as_an_interruption() {
+    {
+        printf '#!/bin/bash\n# pipe-test: a command made by a test\n'
+        printf 'set -euo pipefail\n'
+        printf 'IMPACT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"\n'
+        printf 'source /opt/impact/lib/impact-common.sh\n'
+        printf 'impact_init "$IMPACT_SELF"\n'
+        printf 'impact_parse_args "" "" "" "$@"\n'
+        printf 'impact_require_root\n'
+        printf 'impact_log_enable "$@"\n'
+        printf 'echo "first line"\n'
+        printf 'impact_do "Make the first change of the pipe test" true\n'
+        printf 'sleep 1\n'
+        printf 'echo "a line for a reader that has gone"\n'
+        printf 'impact_do "Make the second change of the pipe test" touch %q\n' "$TEST_TMP/second-change"
+        printf 'impact_summary\n'
+    } >"$TEST_SUITE_TMP/pipe-test"
+    chmod 755 "$TEST_SUITE_TMP/pipe-test"
+    local status=''
+    { sys_as_admin "$TEST_SUITE_TMP/pipe-test" 2>"$TEST_TMP/pipe-test.err" | head -n 2 >/dev/null; status="${PIPESTATUS[0]}"; } || true
+    assert_eq 141 "$status" "exit code of the command"
+    assert_missing "$TEST_TMP/second-change"
+    local block
+    block="$(last_log_block)"
+    assert_contains "$block" 'command: pipe-test'
+    assert_contains "$block" 'result:  FAILED with exit code 141 (interrupted by signal PIPE); the steps listed below ran before it stopped'
+    assert_contains "$block" '  + Make the first change of the pipe test'
+    assert_not_contains "$block" 'second change'
 }
 
 # Log is never written through a link.

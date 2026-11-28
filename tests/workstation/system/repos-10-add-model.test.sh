@@ -54,6 +54,9 @@ HOSTILE_MARK=/tmp/impact-test-hostile-repos
 # The folders whose state the tests compare before and after a run.
 WATCHED=(/etc/impact /opt/impact /srv/impact /mnt/disk_a /mnt/disk_b)
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -63,6 +66,9 @@ suite_setup() {
     rm -f -- "$HOSTILE_MARK"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     rm -f -- "$HOSTILE_MARK"
     sys_clean_slate

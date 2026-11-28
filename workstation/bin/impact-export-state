@@ -277,6 +277,10 @@ write_accounts_list "$WORK/accounts.txt"
 add_item "accounts.txt" "$WORK/accounts.txt"
 add_tree "admin/accounts" "$IMPACT_ACCOUNTS_DIR"
 add_tree "admin/keys" "$IMPACT_KEYS_DIR"
+# The transition note of impact-share-folder, while there is one.
+if [[ -e "$IMPACT_TRANSITION_FILE" || -L "$IMPACT_TRANSITION_FILE" ]]; then
+    add_item "admin/transition.conf" "$IMPACT_TRANSITION_FILE"
+fi
 
 # The current login keys, read with the rights of each person, so that a
 # symbolic link in a home folder can never make root read another file.
@@ -326,6 +330,8 @@ Parts
                      numbers, groups, GitHub name, record state
   admin/accounts/    the account records (/opt/impact/admin/accounts)
   admin/keys/        the received and removed public keys (/opt/impact/admin/keys)
+  admin/transition.conf   the transition note of impact-share-folder, when one
+                     exists (/opt/impact/admin/transition.conf)
   people/<account>/authorized_keys   the current login keys of each person
   models/            the model folders: model.conf and extras (MODEL_DIR)
   commands-VERSION   the version of the commands that wrote this archive
@@ -342,6 +348,8 @@ Order of the steps on a new machine
      admin/keys/.
   5. Copy models/ to MODEL_DIR (owner root, group = the shared group,
      folders 2750, files 640), and check each with impact-check-model.
+  6. Only during a switch-over (admin/transition.conf is in the archive):
+     copy it to /opt/impact/admin/transition.conf (owner root, mode 600).
 
 Files
 END

@@ -62,8 +62,9 @@
 #   own in docker_setup, or the copy belongs to another repository, or
 #   another command works in the folder); 5 no access (the key or the
 #   repository refused by GitHub, or your account is no member of the shared
-#   group); 6 network problem; 129, 130, 143 stopped by a signal (a closed
-#   session, Ctrl+C, a request to end; 128 plus the number of the signal).
+#   group); 6 network problem; 129, 130, 141, 143 stopped by a signal (a
+#   closed session, Ctrl+C, a closed output channel, a request to end; 128
+#   plus the number of the signal).
 #   Besides the reasons listed above, the result line can name "ok" (done,
 #   where no other reason applies) and "failed" (any other failure).
 # =============================================================================

@@ -60,6 +60,10 @@
 #   a storage root that does not exist yet (created; an existing one is left
 #   as it is; one temporary folder is created and removed in each root to
 #   test access control lists)
+#   missing folders above MODEL_DIR or a new storage root (owner root, mode
+#   755; the step names them)
+#   /opt/impact/admin/github_known_hosts.before-<time>: a copy of an older
+#   file of GitHub's host keys that the run replaces
 #   /etc/ssh/sshd_config.d/60-impact.conf and a reload of the SSH service.
 #   The SSH change is checked step by step; if a check fails, the previous
 #   rules file and the previous settings file are put back.
@@ -69,8 +73,11 @@
 #   from top to bottom: the SSH rules first, the group last.
 #   After the first run:
 #     SSH rules:      sudo impact-workstation-setup --remove-ssh-rules
+#     Host keys:      sudo rm /etc/impact/github_known_hosts
 #     Settings file:  sudo rm /etc/impact/impact.conf
-#     Folders:        sudo rmdir <folder>   (while it is empty)
+#     Folders:        sudo rmdir <folder>   (while it is empty; also the
+#                     folders above that the run created, such as
+#                     /srv/impact)
 #     Group:          sudo groupdel <group>   (after its members and the
 #                     folders that use it were removed)
 #   After a later run that changed values: one command that sets the
@@ -80,7 +87,9 @@
 #   this case would leave the members without any SSH restriction.
 #   When there were no SSH rules before the run (they were removed with
 #   --remove-ssh-rules), the line that removes them again comes after that
-#   command, because that command writes them.
+#   command, because that command writes them. The same holds for GitHub's
+#   host keys: the line removes a file that the run created, or puts back
+#   the older file that the run kept (sudo cp -p <copy> <file>).
 #   When a run is stopped by force (for example "kill -9") during the SSH
 #   step, the note /opt/impact/admin/ssh-rules-pending stays. The next run
 #   puts the previous rules file back first and repeats the change with all
@@ -560,14 +569,51 @@ create_group() {
     fi
 }
 
+# missing_parents PATH
+#   Prints the folders above PATH that do not exist yet, from the top down,
+#   one per line. impact_make_dir creates them with owner root, group root
+#   and mode 755.
+#   Example: for /srv/impact/models on a machine with /srv and without
+#   /srv/impact it prints /srv/impact.
+missing_parents() {
+    local current
+    local -a missing=()
+    current="$(dirname -- "$1")"
+    while [[ "$current" != '/' && ! -e "$current" && ! -L "$current" ]]; do
+        # The new entry goes in front: the list runs from the top down.
+        missing=("$current" "${missing[@]}")
+        current="$(dirname -- "$current")"
+    done
+    if ((${#missing[@]} > 0)); then
+        printf '%s\n' "${missing[@]}"
+    fi
+}
+
+# chmod_word MODE
+#   Prints MODE (as "stat -c %a" prints it, for example 755 or 2750) in the
+#   form for an undo line "chmod <word> <folder>" that sets exactly this
+#   mode: with leading zeros to five digits (00755, 02750). For a folder,
+#   GNU chmod keeps the set-group-ID bit under a mode of three or four
+#   digits such as 755; only the form with the extra leading zero clears it
+#   (the rule of the chmod manual, "Directories and the Set-User-ID and
+#   Set-Group-ID Bits").
+chmod_word() {
+    printf '0%04d' "$((10#$1))"
+}
+
 # ensure_dir PATH MODE OWNER GROUP TEXT [UNDO]
 #   Creates one folder, corrects owner, group and mode of an existing one, or
 #   says that it is in order. The folder's content is never touched.
-#   With UNDO "undo", the matching line for "How to undo" is added: remove
-#   the new folder while it is empty, or set the previous owner, group and
-#   mode again.
+#   Missing folders above it are created as well (owner root, mode 755);
+#   the step text names them.
+#   With UNDO "undo", the matching lines for "How to undo" are added: remove
+#   the new folder while it is empty, and then each folder above it that
+#   this run created, or set the previous owner, group and mode again.
+#   "How to undo" is printed newest first (impact_undo_newest_first), so the
+#   folders above are noted first and printed after the folder itself.
 ensure_dir() {
-    local old_facts
+    local old_facts text parent
+    local -a parents=()
     if impact_dir_is "$1" "$2" "$3" "$4"; then
         impact_ok "$1 is in order."
     elif [[ -d "$1" && ! -L "$1" ]]; then
@@ -578,11 +624,19 @@ ensure_dir() {
             # "read -r A B C <<<text" splits the three facts into A, B and C.
             local old_owner old_group old_mode
             read -r old_owner old_group old_mode <<<"$old_facts"
-            impact_undo "Set the previous owner, group and mode of $1 again: sudo chown $old_owner:$old_group $1 && sudo chmod $old_mode $1"
+            impact_undo "Set the previous owner, group and mode of $1 again: sudo chown $old_owner:$old_group $1 && sudo chmod $(chmod_word "$old_mode") $1"
         fi
     else
-        impact_do "Create the folder $1 ($5; owner $3, group $4, mode $2)" impact_make_dir "$1" "$2" "$3" "$4"
+        mapfile -t parents < <(missing_parents "$1")
+        text="Create the folder $1 ($5; owner $3, group $4, mode $2)"
+        if ((${#parents[@]} > 0)); then
+            text+=", and the missing folders above it: ${parents[*]} (owner root, group root, mode 755)"
+        fi
+        impact_do "$text" impact_make_dir "$1" "$2" "$3" "$4"
         if [[ "${6:-}" == 'undo' ]]; then
+            for parent in "${parents[@]}"; do
+                impact_undo "Remove the folder $parent, which this run created above $1, while it is empty: sudo rmdir $parent"
+            done
             impact_undo "Remove the folder $1 while it is empty: sudo rmdir $1"
         fi
     fi
@@ -652,8 +706,17 @@ setup_storage_roots() {
                 impact_ok "The storage root $root exists. It is left as it is."
             fi
         else
-            impact_do "Create the storage root $root (owner root, group $GROUP, mode 2750: members may enter and list)" \
-                impact_make_dir "$root" 2750 root "$GROUP"
+            local -a parents=()
+            local parent text
+            mapfile -t parents < <(missing_parents "$root")
+            text="Create the storage root $root (owner root, group $GROUP, mode 2750: members may enter and list)"
+            if ((${#parents[@]} > 0)); then
+                text+=", and the missing folders above it: ${parents[*]} (owner root, group root, mode 755)"
+            fi
+            impact_do "$text" impact_make_dir "$root" 2750 root "$GROUP"
+            for parent in "${parents[@]}"; do
+                impact_undo "Remove the folder $parent, which this run created above $root, while it is empty: sudo rmdir $parent"
+            done
             impact_undo "Remove the storage root while it is empty: sudo rmdir $root"
         fi
         if impact_in_list "$root" "${known_roots[@]}" && [[ -d "$root" ]]; then
@@ -730,19 +793,22 @@ restore_settings_if_unconfirmed() {
 
 # order_undo_of_new_rules
 #   "How to undo" is printed newest first (impact_undo_newest_first). When
-#   this run wrote the SSH rules where there were none before (an earlier
-#   run removed them with --remove-ssh-rules, or they were deleted by hand)
-#   and also changed settings, the line that puts the previous settings
-#   back writes the SSH rules again. Followed from top to bottom, the line
-#   that removes the rules must therefore come after it, or the rules would
-#   remain. This function moves the removal line in front of the settings
-#   line in the list (which puts it after that line in the printed list),
-#   with a text that says why. It changes nothing in every other case, for
-#   example at the first run (the settings file is removed then, and the
-#   removal of the rules comes first).
+#   this run also changed settings, the line that puts the previous settings
+#   back runs this command again, and that run writes the SSH rules and
+#   GitHub's host keys as this version delivers them. Two undo lines must
+#   therefore come after it when they are followed from top to bottom:
+#   the removal of the SSH rules when there were none before this run (an
+#   earlier run removed them with --remove-ssh-rules, or they were deleted
+#   by hand), and the line that removes GitHub's host keys or puts their
+#   previous file back (KNOWN_HOSTS_UNDO). Otherwise those files would stay
+#   as this run left them. This function moves these lines in front of the
+#   settings line in the list (which puts them after that line in the
+#   printed list), with a text that starts with "Then". It changes nothing
+#   in every other case, for example at the first run (the settings file is
+#   removed then, and these lines come first).
 order_undo_of_new_rules() {
-    local index settings_index=-1 remove_index=-1
-    local -a ordered=()
+    local index settings_index=-1 remove_index=-1 hosts_index=-1
+    local -a ordered=() late=()
     if [[ "$SETTINGS_UNDO" != *': sudo impact-workstation-setup '* ]]; then
         return 0
     fi
@@ -752,25 +818,48 @@ order_undo_of_new_rules() {
             settings_index="$index"
         elif [[ "${IMPACT_UNDO[index]}" == "$IMPACT_SSH_REMOVE_UNDO" ]]; then
             remove_index="$index"
+        elif [[ -n "$KNOWN_HOSTS_UNDO" && "${IMPACT_UNDO[index]}" == "$KNOWN_HOSTS_UNDO" ]]; then
+            hosts_index="$index"
         fi
     done
-    if ((settings_index < 0 || remove_index < settings_index)); then
+    if ((settings_index < 0)); then
+        return 0
+    fi
+    # The lines to move, in the order in which they are printed after the
+    # settings line: first the host keys, then the SSH rules (the list is
+    # printed from its end, so the SSH rules go into it first).
+    if ((remove_index > settings_index)); then
+        late+=("Then remove the SSH rules again (there were none before this run): sudo impact-workstation-setup --remove-ssh-rules")
+    fi
+    if ((hosts_index > settings_index)); then
+        # "${TEXT:0:1}" is the first character, "${TEXT:1}" the rest.
+        late+=("Then $(impact_lower "${KNOWN_HOSTS_UNDO:0:1}")${KNOWN_HOSTS_UNDO:1}")
+    fi
+    if ((${#late[@]} == 0)); then
         return 0
     fi
     for index in "${!IMPACT_UNDO[@]}"; do
         if ((index == settings_index)); then
-            ordered+=("Then remove the SSH rules again (there were none before this run): sudo impact-workstation-setup --remove-ssh-rules")
+            ordered+=("${late[@]}")
         fi
-        if ((index != remove_index)); then
+        if ((index != remove_index || remove_index < settings_index)) && ((index != hosts_index || hosts_index < settings_index)); then
             ordered+=("${IMPACT_UNDO[index]}")
         fi
     done
     IMPACT_UNDO=("${ordered[@]}")
 }
 
-# install_known_hosts
-#   Copies GitHub's host keys from the delivered file to /etc/impact.
+# install_known_hosts SAVED_COPY
+#   Copies GitHub's host keys from the delivered file to /etc/impact. When
+#   SAVED_COPY is given (a file in /opt/impact/admin), the previous file is
+#   copied there first, with its owner, group and mode, so the undo line
+#   can put it back.
 install_known_hosts() {
+    if [[ -n "${1:-}" ]]; then
+        # cp -p keeps mode, owner and group; -T treats the target as a file
+        # name; --no-dereference never follows a symbolic link.
+        cp -p -T --no-dereference -- "$IMPACT_KNOWN_HOSTS_FILE" "$1" || return 1
+    fi
     impact_write_file_atomic "$IMPACT_KNOWN_HOSTS_FILE" 644 root root <"$IMPACT_BASE_DIR/etc/github_known_hosts"
 }
 
@@ -874,12 +963,27 @@ for key in "${IMPACT_CONF_KEYS[@]}"; do
 done
 
 impact_step "GitHub's host keys for impact-get-repo"
+KNOWN_HOSTS_UNDO=''
 if impact_file_has_content "$IMPACT_KNOWN_HOSTS_FILE" "$IMPACT_BASE_DIR/etc/github_known_hosts" &&
     impact_file_is "$IMPACT_KNOWN_HOSTS_FILE" 644 root root; then
     impact_ok "$IMPACT_KNOWN_HOSTS_FILE is up to date."
+elif [[ -f "$IMPACT_KNOWN_HOSTS_FILE" && ! -L "$IMPACT_KNOWN_HOSTS_FILE" ]]; then
+    # An older file (for example from an earlier version of the commands):
+    # it is kept under a name with the time, and the undo line puts it back
+    # with its owner, group and mode. Removing it would delete a file that
+    # this run did not create.
+    KNOWN_HOSTS_COPY="$IMPACT_ADMIN_DIR/github_known_hosts.before-$(date -u '+%Y%m%dT%H%M%SZ')"
+    if impact_is_dry_run; then
+        KNOWN_HOSTS_COPY="$IMPACT_ADMIN_DIR/github_known_hosts.before-<time of the run>"
+    fi
+    impact_do "Write $IMPACT_KNOWN_HOSTS_FILE (GitHub's three published host keys; owner root, mode 644), after keeping the previous file as $KNOWN_HOSTS_COPY" \
+        install_known_hosts "$KNOWN_HOSTS_COPY"
+    KNOWN_HOSTS_UNDO="Put the previous file of GitHub's host keys back: sudo cp -p $KNOWN_HOSTS_COPY $IMPACT_KNOWN_HOSTS_FILE"
+    impact_undo "$KNOWN_HOSTS_UNDO"
 else
     impact_do "Write $IMPACT_KNOWN_HOSTS_FILE (GitHub's three published host keys; owner root, mode 644)" install_known_hosts
-    impact_undo "Remove GitHub's host keys: sudo rm $IMPACT_KNOWN_HOSTS_FILE"
+    KNOWN_HOSTS_UNDO="Remove GitHub's host keys (there was no such file before this run): sudo rm $IMPACT_KNOWN_HOSTS_FILE"
+    impact_undo "$KNOWN_HOSTS_UNDO"
 fi
 
 impact_step "SSH rules for the members of '$GROUP'"

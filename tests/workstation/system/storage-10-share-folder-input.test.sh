@@ -45,6 +45,9 @@ T="$SYS_ROOT_A/Example"
 OUTER_LINK=/mnt/link-to-example
 HOSTILE_MARK=/tmp/impact-test-hostile-mark
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -64,6 +67,9 @@ suite_setup() {
     rm -f -- "$HOSTILE_MARK"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     umount -- "$SYS_ROOT_A/mp" 2>/dev/null || true
     rm -f -- "$OUTER_LINK" "$HOSTILE_MARK"
@@ -139,7 +145,9 @@ test_hostile_names_are_refused() {
 
 # Wrong option combinations are refused.
 test_wrong_option_combinations_are_refused() {
-    refused 2 '--repair cannot be combined with a transition option' "$T" --repair --transition-user oldshared
+    # "--repair --transition-user" is accepted (storage-20 shows what it
+    # does); --repair cannot take access entries away.
+    refused 2 '--repair cannot be combined with --remove-transition-user' "$T" --repair --remove-transition-user oldshared
     refused 2 'not both' "$T" --transition-user oldshared --remove-transition-user oldshared
     refused 2 '--restore cannot be combined with --repair' --restore x --repair
     refused 2 'Too many arguments' --restore x "$T"

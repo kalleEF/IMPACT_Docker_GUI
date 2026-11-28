@@ -62,6 +62,9 @@ OUTSIDE=/mnt/disk_a/outside          # same disk, outside the storage root
 PRIVATE=/mnt/disk_a/private-alice    # same disk, a folder of alice only
 BEFORE="before-first-run.snapshot"   # name of a file in TEST_SUITE_TMP
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -75,6 +78,9 @@ suite_setup() {
     snapshot_take "$TEST_SUITE_TMP/$BEFORE" --no-accounts "$T" "$OUTSIDE"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     umount -- "$T/mounted" 2>/dev/null || true
     sys_clean_slate
@@ -334,6 +340,17 @@ test_walk_and_library_agree_on_every_kind_of_entry() {
     setfacl -m "u:$uid:rw,g::rw" -- "$base/f-old-rw"
     printf 'x\n' >"$base/f-old-r"; chgrp "$SYS_GROUP" -- "$base/f-old-r"
     setfacl -m "u:$uid:r,g::rw" -- "$base/f-old-r"
+    # Data files with entries that carry the execute right: inherited from
+    # a default ACL and masked (follows the rules), the same after "chmod
+    # 644" (the mask removes write), executable for the group and the old
+    # account (the result of setfacl's "X"), and group x without owner x.
+    printf 'x\n' >"$base/f-inherited"; chmod 664 -- "$base/f-inherited"; chgrp "$SYS_GROUP" -- "$base/f-inherited"
+    setfacl -m "u:$uid:rwx,g::rwx,m::rw-" -- "$base/f-inherited"
+    printf 'x\n' >"$base/f-inherited-644"; chmod 664 -- "$base/f-inherited-644"; chgrp "$SYS_GROUP" -- "$base/f-inherited-644"
+    setfacl -m "u:$uid:rwx,g::rwx,m::r--" -- "$base/f-inherited-644"
+    printf 'x\n' >"$base/f-x-for-group"; chmod 664 -- "$base/f-x-for-group"; chgrp "$SYS_GROUP" -- "$base/f-x-for-group"
+    setfacl -m "u:$uid:rwx,g::rwx" -- "$base/f-x-for-group"
+    printf 'x\n' >"$base/f-674"; chmod 674 -- "$base/f-674"; chgrp "$SYS_GROUP" -- "$base/f-674"
 
     local -a paths=() kinds=() ids=()
     while IFS= read -r -d '' name; do
@@ -367,7 +384,7 @@ test_walk_and_library_agree_on_every_kind_of_entry() {
         done
     done
     # Both answers must occur often, or the comparison proves little.
-    assert_eq 57 "$checked" "number of comparisons"
+    assert_eq 69 "$checked" "number of comparisons"
     ((oks >= 10 && checked - oks >= 10)) || fail "only $oks of $checked entries follow the rules; the variants are too one-sided"
     rm -rf -- "$base"
 }
@@ -478,6 +495,154 @@ test_transition_account_gets_access_and_loses_it_again() {
     assert_status 0
     assert_output_contains 'Nothing to do'
     setfacl -x u:oldshared -- "$SYS_ROOT_A"
+}
+
+# Data files never become executable for the group or the transition
+# account. A file created in a shared folder inherits the default ACL (the
+# group entry and the entry of the transition account with execute,
+# limited by the mask); "chmod 644", "cp -p" and "mv" from another file
+# system reduce its mode afterwards. The full run gives such files read and
+# write, and execute only where the owner may execute. A data file that an
+# earlier version made executable for the group is found and corrected by
+# --repair. (Before, setfacl's "X" saw the execute right of the inherited
+# entries and set group::rwx and user:<transition account>:rwx.)
+test_data_files_never_become_executable_for_the_group() {
+    local out="$T/outputs" uid src file acl
+    uid="$(id -u oldshared)"
+    setfacl -m u:oldshared:x -- "$SYS_ROOT_A"
+    run_cmd sys_as_admin "$SHARE" "$T" --transition-user oldshared
+    assert_status 0
+    # A source folder of alice on another file system (/tmp), for "mv".
+    src="$TEST_SUITE_TMP/alice-source"
+    mkdir -p -- "$src"
+    chown alice:alice -- "$src"
+    as_person alice "printf 'a\n' >'$out/x-chmod.csv' && chmod 644 '$out/x-chmod.csv' &&
+        printf 'b\n' >\$HOME/x-cp.csv && chmod 644 \$HOME/x-cp.csv && cp -p \$HOME/x-cp.csv '$out/x-cp.csv' &&
+        printf 'c\n' >'$src/x-mv.csv' && chmod 644 '$src/x-mv.csv' && mv '$src/x-mv.csv' '$out/x-mv.csv' &&
+        printf 'd\n' >'$out/x-damaged.csv' &&
+        printf '#!/bin/sh\n' >'$out/x-tool.sh' && chmod 755 '$out/x-tool.sh'" ||
+        fail "alice cannot create the test files"
+    # The case of the finding: the inherited entries carry the execute
+    # right, the mask (from chmod 644) hides it.
+    acl="$(getfacl -c -n -E -- "$out/x-chmod.csv")"
+    assert_contains "$acl" 'group::rwx'
+    assert_contains "$acl" "user:$uid:rwx"
+    assert_contains "$acl" 'mask::r--'
+    # What setfacl's "X" made of such a file before.
+    setfacl -m "g::rwx,u:$uid:rwx" -- "$out/x-damaged.csv"
+    run_cmd sys_as_admin "$SHARE" "$T"
+    assert_status 0
+    for file in x-chmod.csv x-cp.csv x-mv.csv x-damaged.csv; do
+        acl="$(getfacl -c -n -E -- "$out/$file")"
+        assert_contains "$acl" 'user::rw-' "owner entry of $file"
+        assert_contains "$acl" 'group::rw-' "group entry of $file"
+        assert_contains "$acl" "user:$uid:rw-" "entry of the transition account on $file"
+        assert_contains "$acl" 'mask::rw-' "mask of $file"
+        assert_eq 664 "$(stat -c '%a' -- "$out/$file")" "mode of $file"
+    done
+    acl="$(getfacl -c -n -E -- "$out/x-tool.sh")"
+    assert_contains "$acl" 'group::rwx'
+    assert_contains "$acl" "user:$uid:rwx"
+    assert_eq 775 "$(stat -c '%a' -- "$out/x-tool.sh")" "mode of the script"
+    as_person oldshared "printf 'o\n' >>'$out/x-chmod.csv' && printf 'o\n' >>'$out/x-mv.csv'" ||
+        fail "the transition account cannot write the data files"
+    # --repair finds a data file that became executable for the group.
+    setfacl -m "g::rwx,u:$uid:rwx" -- "$out/x-damaged.csv"
+    run_cmd sys_as_admin "$SHARE" "$T" --repair
+    assert_status 0
+    assert_output_contains 'Files that deviate from the rules: 1 ('
+    acl="$(getfacl -c -n -E -- "$out/x-damaged.csv")"
+    assert_contains "$acl" 'group::rw-'
+    assert_contains "$acl" 'mask::rw-'
+    load_settings
+    assert_eq "$(printf '%q' "$T/hard-outside")" "$(deviating_entries "$T")" "entries that deviate"
+    run_cmd sys_as_admin "$SHARE" "$T" --remove-transition-user oldshared
+    assert_status 0
+    setfacl -x u:oldshared -- "$SYS_ROOT_A"
+    rm -f -- "$out"/x-*.csv "$out/x-tool.sh"
+}
+
+# --repair keeps the transition (step 4.6 of the switch-over runs --repair
+# once while the way back to version 2.0 stays open). The run with
+# --transition-user notes the folder; a file and a folder that a colleague
+# moves in with umask 077 are repaired by "--repair" alone, and the
+# transition account can write both afterwards. "--repair
+# --transition-user" is accepted with the same meaning. A second
+# transition account and --remove-transition-user for a folder inside the
+# noted folder are refused (exit code 4) before any change. After
+# --remove-transition-user, --repair gives no access entry any more, and
+# --restore of that run puts the note back. (Before, --repair gave the
+# moved-in entries no access entry, and "--repair --transition-user" was
+# refused with exit code 2.)
+test_repair_keeps_the_transition_until_it_is_removed() {
+    local out="$T/outputs" uid note=/opt/impact/admin/transition.conf backup
+    uid="$(id -u oldshared)"
+    setfacl -m u:oldshared:x -- "$SYS_ROOT_A"
+    run_cmd sys_as_admin "$SHARE" "$T" --transition-user oldshared --dry-run
+    assert_status 0
+    assert_output_contains 'A real run would do this:'
+    assert_output_contains "  + Note $T in the transition note $note"
+    # The earlier tests of this file ended their transitions; their note
+    # names no folder.
+    if [[ -e "$note" ]]; then
+        assert_file_not_contains "$note" "FOLDERS=$T"
+    fi
+    run_cmd sys_as_admin "$SHARE" "$T" --transition-user oldshared
+    assert_status 0
+    assert_output_contains "  + Note $T in the transition note $note"
+    assert_file_facts "$note" 600 root root
+    assert_file_contains "$note" 'ACCOUNT=oldshared'
+    assert_file_contains "$note" "USER_NUMBER=$uid"
+    assert_file_contains "$note" "FOLDERS=$T"
+    mkdir -p -- "$PRIVATE"
+    chown alice:alice -- "$PRIVATE"
+    chmod 700 -- "$PRIVATE"
+    as_person alice "printf 'm\n' >'$PRIVATE/t-moved.txt' && mkdir '$PRIVATE/t-moved-dir' && printf 'n\n' >'$PRIVATE/t-moved-dir/inner.txt' && mv '$PRIVATE/t-moved.txt' '$PRIVATE/t-moved-dir' '$out/'" ||
+        fail "alice cannot move her entries in"
+    if as_person oldshared "printf 'x\n' >>'$out/t-moved.txt'" 2>/dev/null; then
+        fail "the transition account can write the moved file before the repair; the test proves nothing"
+    fi
+    run_cmd sys_as_admin "$SHARE" "$T" --repair
+    assert_status 0
+    assert_output_contains "Transition account: oldshared (number $uid), from the transition note ($T,"
+    as_person oldshared "printf 'x\n' >>'$out/t-moved.txt' && printf 'x\n' >>'$out/t-moved-dir/inner.txt' && printf 'x\n' >'$out/t-moved-dir/from-old.txt'" ||
+        fail "the transition account cannot write the repaired entries"
+    as_person alice "printf 'p\n' >'$PRIVATE/t-second.txt' && mv '$PRIVATE/t-second.txt' '$out/'" || fail "alice cannot move a file in"
+    run_cmd sys_as_admin "$SHARE" "$T" --repair --transition-user oldshared
+    assert_status 0
+    as_person oldshared "printf 'x\n' >>'$out/t-second.txt'" || fail "the transition account cannot write the second file"
+    # Requests that conflict with the note change nothing.
+    snapshot_unchanged_by --content --no-accounts /mnt/disk_a /opt/impact/admin -- sys_as_admin "$SHARE" "$T" --transition-user bob
+    assert_status 4
+    assert_output_contains 'The transition note /opt/impact/admin/transition.conf names the account oldshared'
+    snapshot_unchanged_by --content --no-accounts /mnt/disk_a /opt/impact/admin -- sys_as_admin "$SHARE" "$out" --remove-transition-user oldshared
+    assert_status 4
+    assert_output_contains "$out lies inside $T, which keeps the access entry of oldshared"
+    # The end of the transition.
+    run_cmd sys_as_admin "$SHARE" "$T" --remove-transition-user oldshared
+    assert_status 0
+    assert_output_contains "  + Take $T off the transition note $note"
+    assert_file_contains "$note" 'FOLDERS='
+    assert_file_not_contains "$note" "FOLDERS=$T"
+    backup="$(sed -n -e 's/^  - Put the previous rights and the transition note as it was back: sudo impact-share-folder --restore \(.*\)$/\1/p' <<<"$RUN_OUTPUT")"
+    [[ -n "$backup" ]] || fail "the undo line of the removal names no backup"
+    as_person alice "printf 'q\n' >'$PRIVATE/t-third.txt' && mv '$PRIVATE/t-third.txt' '$out/'" || fail "alice cannot move a file in"
+    run_cmd sys_as_admin "$SHARE" "$T" --repair
+    assert_status 0
+    assert_output_not_contains 'Transition account:'
+    assert_eq 0 "$(getfacl -c -n -- "$out/t-third.txt" | grep -c -- ":$uid:" || true)" "access entries of the transition account on the third file"
+    # --restore of the removal puts the entries and the note back.
+    run_cmd sys_as_admin "$SHARE" --restore "$backup"
+    assert_status 0
+    assert_output_contains "Put the transition note $note back as it was before that run (folders in the transition: $T)"
+    assert_output_contains "Apply the shared rules again: sudo impact-share-folder $T --remove-transition-user oldshared"
+    assert_file_contains "$note" "FOLDERS=$T"
+    as_person oldshared "printf 'x\n' >>'$out/t-moved.txt'" || fail "the transition account cannot write after the restore"
+    # Clean up for the next tests: the end of the transition again.
+    run_cmd sys_as_admin "$SHARE" "$T" --remove-transition-user oldshared
+    assert_status 0
+    setfacl -x u:oldshared -- "$SYS_ROOT_A"
+    rm -rf -- "$out"/t-moved.txt "$out"/t-moved-dir "$out"/t-second.txt "$out"/t-third.txt
 }
 
 # Restore names files whose special bits it leaves.

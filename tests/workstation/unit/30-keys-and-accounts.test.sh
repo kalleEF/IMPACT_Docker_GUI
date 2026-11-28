@@ -34,6 +34,9 @@
 # shellcheck source=../lib/testlib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/testlib.sh"
 
+# setup
+#   Runs before every test of this file, in the same process: loads the
+#   library of the working copy into the test.
 setup() {
     load_library
 }

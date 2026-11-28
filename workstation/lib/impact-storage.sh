@@ -18,7 +18,11 @@
 #           a "default ACL" is set (new entries are writable for the group
 #           whatever the creating account's own default, its umask, says).
 #   File:   group = the shared group; the group may read and write; the
-#           group may execute where the file is executable.
+#           group may execute exactly where the owner may execute the
+#           file. The same holds for the access entry of the transition
+#           account (see impact-share-folder). The decision looks at the
+#           owner's own right only, never at other entries of the ACL, so a
+#           data file never becomes executable for the group.
 #   The rights of the owner and of all others stay as they are.
 #   An ACL (access control list) is a list of extra access entries that Linux
 #   stores next to the usual owner, group and mode of a file.
@@ -94,6 +98,13 @@ IMPACT_STORAGE_ERROR=''      # why a path was refused
 # Set by impact_shared_apply_dir and impact_shared_apply_files: 1 when the
 # call changed something, 0 when everything was already right.
 IMPACT_SHARED_CHANGED=0
+
+# Results of impact_transition_note_load (the transition note).
+IMPACT_TRANSITION_ACCOUNT=''         # the transition account, or empty
+IMPACT_TRANSITION_UID=''             # its user number as noted, or empty
+IMPACT_TRANSITION_CHANGED=''         # time of the last change of the note
+IMPACT_TRANSITION_FOLDERS=()         # the folders in the transition
+IMPACT_TRANSITION_ERROR=''           # why the note cannot be used
 
 # Internal state.
 IMPACT__SHARED_FD=''                 # open handle of the folder being worked on
@@ -737,16 +748,38 @@ impact__shared_file_guard() {
     impact__root_holding "$1" >/dev/null
 }
 
+# impact__effective_rights ENTRY MASK
+#   Internal: prints the rights an ACL entry really gives: a right counts
+#   only when the entry AND the mask both have it. MASK is empty when the
+#   file has no mask (no further named entries); the entry then counts as
+#   it is. Example: "rwx" with the mask "rw-" gives "rw-".
+impact__effective_rights() {
+    local entry="$1" mask="${2:-rwx}" out='' index
+    for index in 0 1 2; do
+        # "${entry:index:1}" is one character of the text.
+        if [[ "${entry:index:1}" != '-' && -n "${entry:index:1}" && "${mask:index:1}" != '-' ]]; then
+            out+="${entry:index:1}"
+        else
+            out+='-'
+        fi
+    done
+    printf '%s' "$out"
+}
+
 # impact_shared_file_is_ok FILE GROUP [ACCOUNT STATE]
 #   Read-only. Result: success when the plain file FILE follows the shared
 #   rules: group GROUP; the group may read and write; the group may execute
-#   when the owner may. ACCOUNT and STATE as for impact_shared_dir_is_ok
-#   (for a file, "present" means an entry with at least read and write).
+#   exactly when the owner may. "May" means the rights that really apply:
+#   an entry together with the mask of the ACL. When the owner may not
+#   execute the file, the mask must not allow execution either, so no
+#   further named entry gives it. ACCOUNT and STATE as for
+#   impact_shared_dir_is_ok (for a file, "present" means an entry with read
+#   and write, and with execute exactly when the owner may execute).
 #   Failure when the file deviates, is no plain file, or lies outside the
 #   storage roots.
 impact_shared_file_is_ok() {
     local file="$1" group="$2" account="${3:-}" state="${4:-}"
-    local gid uid='' rights mask named
+    local gid uid='' rights mask named runnable=0
     gid="$(impact_group_gid "$group")" || return 1
     if [[ -n "$account" ]]; then
         uid="$(impact__shared_account_uid "$account" "$state")" || return 1
@@ -756,15 +789,25 @@ impact_shared_file_is_ok() {
     [[ "$(stat -c '%g' -- "$file" 2>/dev/null)" == "$gid" ]] || return 1
     # -R -P makes getfacl skip a symbolic link given as argument.
     impact__acl_read "$file" -R -P || return 1
-    rights="${IMPACT__ACL[group:]-}"
-    mask="${IMPACT__ACL[mask:]-rwx}"
-    [[ "$rights" == rw? && "$mask" == rw? ]] || return 1
     if [[ "${IMPACT__ACL[user:]-}" == ??x ]]; then
-        [[ "$rights" == ??x && "$mask" == ??x ]] || return 1
+        runnable=1
+    fi
+    mask="${IMPACT__ACL[mask:]-}"
+    rights="$(impact__effective_rights "${IMPACT__ACL[group:]-}" "$mask")"
+    [[ "$rights" == rw? ]] || return 1
+    if ((runnable == 1)); then
+        [[ "$rights" == ??x ]] || return 1
+    else
+        [[ "$rights" != ??x && "$mask" != ??x ]] || return 1
     fi
     if [[ "$state" == 'present' ]]; then
-        named="${IMPACT__ACL[user:$uid]-}"
+        named="$(impact__effective_rights "${IMPACT__ACL[user:$uid]-}" "$mask")"
         [[ "$named" == rw? ]] || return 1
+        if ((runnable == 1)); then
+            [[ "$named" == ??x ]] || return 1
+        else
+            [[ "$named" != ??x ]] || return 1
+        fi
     elif [[ "$state" == 'absent' ]]; then
         [[ ! -v IMPACT__ACL[user:$uid] ]] || return 1
     fi
@@ -808,23 +851,65 @@ impact_shared_apply_files() {
             return 1
         fi
     done
+    # The mode of every file, in one call; "%a" is the mode as an octal
+    # number, for example 644. Without -L, stat never follows a link.
+    local -a modes=() plain=() runnable=()
+    local index
+    mapfile -t modes < <(stat -c '%a' -- "$@" 2>/dev/null)
+    if ((${#modes[@]} != $#)); then
+        impact_error "The modes of the files could not be read (a file disappeared while the command ran)."
+        return 1
+    fi
+    # Sort the files into two lists: those that their owner may execute
+    # (8#100 is the owner's execute bit) and the others, the data files.
+    # "${@:N:1}" is the parameter number N.
+    for index in "${!modes[@]}"; do
+        if (((8#${modes[index]} & 8#100) != 0)); then
+            runnable+=("${@:index+1:1}")
+        else
+            plain+=("${@:index+1:1}")
+        fi
+    done
     # chgrp -h changes a symbolic link itself and never the file it points
     # to, should an entry be swapped for a link at the last moment.
     chgrp -h -- "$gid" "$@" || return 1
-    # "X" means: execute right only where the file already is executable.
-    entries='g::rwX'
-    if [[ "$state" == 'present' ]]; then
-        entries+=",u:$uid:rwX"
-    fi
     # -R -P: setfacl skips symbolic links given as arguments. For a plain
     # file, -R has no further effect. The manual of acl 2.3.1 (Ubuntu 22.04)
     # says that -P acts only together with -R, so -R stays: without it, a
     # file swapped for a link at the last moment could be followed. The
     # opposite case, a file swapped for a real folder, makes setfacl give
     # that folder's content the group rules; it stays on the shared storage.
-    setfacl -R -P -m "$entries" -- "$@" || return 1
+    # The entry of the transition account goes first when it is to be
+    # removed: setfacl -x computes the mask again, and the explicit mask
+    # below must have the last word.
     if [[ "$state" == 'absent' ]]; then
         setfacl -R -P -x "u:$uid" -- "$@" || return 1
+    fi
+    # The rights are given exactly, never with setfacl's "X": "X" adds the
+    # execute right when ANY entry of the ACL has it (for example the entry
+    # of the group inherited from a folder's default ACL), and it would make
+    # a data file executable for the group.
+    # Data files: read and write for the group (and the transition account),
+    # and the mask "m::rw-" so that no further named entry can execute the
+    # file either. (setfacl keeps a mask that is given explicitly; on a file
+    # without further named entries the mask simply sets the group rights.)
+    local entries
+    if ((${#plain[@]} > 0)); then
+        entries='g::rw-,m::rw-'
+        if [[ "$state" == 'present' ]]; then
+            entries+=",u:$uid:rw-"
+        fi
+        setfacl -R -P -m "$entries" -- "${plain[@]}" || return 1
+    fi
+    # Files that the owner may execute: the group (and the transition
+    # account) may execute them as well; setfacl computes the mask from the
+    # entries.
+    if ((${#runnable[@]} > 0)); then
+        entries='g::rwx'
+        if [[ "$state" == 'present' ]]; then
+            entries+=",u:$uid:rwx"
+        fi
+        setfacl -R -P -m "$entries" -- "${runnable[@]}" || return 1
     fi
     IMPACT_SHARED_CHANGED=1
     return 0
@@ -842,4 +927,127 @@ impact_shared_apply_file() {
         return 0
     fi
     impact_shared_apply_files "$group" "$@" -- "$file"
+}
+
+# =============================================================================
+# The transition note (read here; impact-share-folder writes it)
+# =============================================================================
+# During the switch-over from version 2.0, the old shared account keeps an
+# access entry (read and write) on the shared storage, so containers of
+# version 2.0 can still write there. The option --transition-user of
+# impact-share-folder gives that entry and notes the folder in the file
+# /opt/impact/admin/transition.conf (root only); --remove-transition-user
+# takes the entry away and the folder off the note. Later
+# runs of impact-share-folder on a noted folder (also --repair) give every
+# entry they repair the same entry, and impact-check knows from the note
+# that keys of colleagues in the old shared account are expected. The file
+# has the KEY=value form of the settings file:
+#   TRANSITION_RECORD_VERSION=1
+#   ACCOUNT=<the transition account>
+#   USER_NUMBER=<its user number when it was noted>
+#   FOLDERS=<comma-separated folders, fully resolved; empty: no transition>
+#   CHANGED=<time of the last change, UTC>
+
+# The keys of the note, in the order in which they are written.
+readonly -a IMPACT_TRANSITION_KEYS=(TRANSITION_RECORD_VERSION ACCOUNT USER_NUMBER FOLDERS CHANGED)
+
+# impact_transition_note_load
+#   Reads the transition note. Sets IMPACT_TRANSITION_ACCOUNT,
+#   IMPACT_TRANSITION_UID, IMPACT_TRANSITION_CHANGED and the list
+#   IMPACT_TRANSITION_FOLDERS. Without a note all of them stay empty, which
+#   means: no transition. The note is never executed; a note that another
+#   account than root could change is refused. Needs root rights.
+#   Result: 0 read, also when there is no note; 1 the note cannot be used
+#   (the reason is in IMPACT_TRANSITION_ERROR).
+#   Example: impact_transition_note_load || impact_die 1 "$IMPACT_TRANSITION_ERROR" ""
+impact_transition_note_load() {
+    local file="$IMPACT_TRANSITION_FILE" key folder
+    local -A parsed=()
+    local -a order=() errors=() folders=()
+    IMPACT_TRANSITION_ACCOUNT=''
+    IMPACT_TRANSITION_UID=''
+    IMPACT_TRANSITION_CHANGED=''
+    IMPACT_TRANSITION_FOLDERS=()
+    IMPACT_TRANSITION_ERROR=''
+    if [[ ! -e "$file" && ! -L "$file" ]]; then
+        return 0
+    fi
+    if ! impact_file_is_trusted "$file"; then
+        IMPACT_TRANSITION_ERROR="The transition note $file is not safe to use: $IMPACT_CHECK_REASON"
+        return 1
+    fi
+    if ! impact_kv_parse "$file" parsed order errors; then
+        IMPACT_TRANSITION_ERROR="The transition note $file cannot be read: ${errors[0]:-unknown problem}"
+        return 1
+    fi
+    for key in "${IMPACT_TRANSITION_KEYS[@]}"; do
+        if [[ ! -v parsed[$key] ]]; then
+            IMPACT_TRANSITION_ERROR="The transition note $file lacks the key $key."
+            return 1
+        fi
+    done
+    if [[ "${parsed[TRANSITION_RECORD_VERSION]}" != '1' ]]; then
+        IMPACT_TRANSITION_ERROR="The transition note $file has an unknown format version."
+        return 1
+    fi
+    if [[ -n "${parsed[ACCOUNT]}" ]] && ! impact_valid_account_name "${parsed[ACCOUNT]}"; then
+        IMPACT_TRANSITION_ERROR="ACCOUNT in the transition note $file is no account name."
+        return 1
+    fi
+    if ! [[ "${parsed[USER_NUMBER]}" =~ ^[0-9]{0,10}$ ]]; then
+        IMPACT_TRANSITION_ERROR="USER_NUMBER in the transition note $file is no number."
+        return 1
+    fi
+    impact_split_list "${parsed[FOLDERS]}" folders
+    for folder in "${folders[@]}"; do
+        if ! impact_valid_abs_path "$folder"; then
+            IMPACT_TRANSITION_ERROR="FOLDERS in the transition note $file holds '$(impact_display "$folder")', which is no clean absolute path."
+            return 1
+        fi
+    done
+    if ((${#folders[@]} > 0)) && [[ -z "${parsed[ACCOUNT]}" || -z "${parsed[USER_NUMBER]}" ]]; then
+        IMPACT_TRANSITION_ERROR="The transition note $file names folders, and no account or user number."
+        return 1
+    fi
+    IMPACT_TRANSITION_ACCOUNT="${parsed[ACCOUNT]}"
+    IMPACT_TRANSITION_UID="${parsed[USER_NUMBER]}"
+    IMPACT_TRANSITION_CHANGED="${parsed[CHANGED]}"
+    IMPACT_TRANSITION_FOLDERS=("${folders[@]}")
+    return 0
+}
+
+# impact_transition_active
+#   Result: success when the loaded note names at least one folder, that
+#   is, while the transition runs. Call impact_transition_note_load first.
+impact_transition_active() {
+    ((${#IMPACT_TRANSITION_FOLDERS[@]} > 0)) && [[ -n "$IMPACT_TRANSITION_ACCOUNT" ]]
+}
+
+# impact_transition_folder_for PATH
+#   Prints the folder of the loaded note that holds PATH: PATH itself or
+#   the closest folder above it. Pure text; PATH must be fully resolved.
+#   Result: failure when no noted folder holds PATH.
+impact_transition_folder_for() {
+    local path="$1" folder best=''
+    for folder in "${IMPACT_TRANSITION_FOLDERS[@]}"; do
+        if [[ "$path" == "$folder" ]] || impact_path_is_below "$path" "$folder"; then
+            if ((${#folder} > ${#best})); then
+                best="$folder"
+            fi
+        fi
+    done
+    [[ -n "$best" ]] || return 1
+    printf '%s' "$best"
+}
+
+# impact_transition_folders_below PATH
+#   Prints the folders of the loaded note that lie inside PATH (not PATH
+#   itself), one per line. Pure text.
+impact_transition_folders_below() {
+    local folder
+    for folder in "${IMPACT_TRANSITION_FOLDERS[@]}"; do
+        if impact_path_is_below "$folder" "$1"; then
+            printf '%s\n' "$folder"
+        fi
+    done
 }

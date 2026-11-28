@@ -104,6 +104,7 @@ impact_require_tools getent runuser ssh-keygen
 GROUP="${IMPACT_CONF[SHARED_GROUP]}"
 EXIT_CODE="$IMPACT_EXIT_OK"
 COUNT_ENROLLED=0
+COUNT_UNFINISHED=0
 COUNT_REMOVED=0
 COUNT_DELETED=0
 
@@ -188,8 +189,11 @@ show_account() {
         return 0
     fi
     state="${IMPACT_ACCOUNT_RECORD[STATE]}"
-    if [[ "$state" == 'enrolled' || "$state" == 'enrolling' ]]; then
+    if [[ "$state" == 'enrolled' ]]; then
         COUNT_ENROLLED=$((COUNT_ENROLLED + 1))
+    elif [[ "$state" == 'enrolling' ]]; then
+        # impact-add-user stopped before the end of the enrolment.
+        COUNT_UNFINISHED=$((COUNT_UNFINISHED + 1))
     else
         COUNT_REMOVED=$((COUNT_REMOVED + 1))
     fi
@@ -245,5 +249,9 @@ elif impact_group_exists docker; then
 fi
 
 impact_say ''
-impact_say "Summary: $COUNT_ENROLLED enrolled, $COUNT_REMOVED removed, $COUNT_DELETED deleted; $OTHERS other group memberships."
+UNFINISHED_TEXT=''
+if ((COUNT_UNFINISHED > 0)); then
+    UNFINISHED_TEXT=", $COUNT_UNFINISHED enrolment not finished"
+fi
+impact_say "Summary: $COUNT_ENROLLED enrolled$UNFINISHED_TEXT, $COUNT_REMOVED removed, $COUNT_DELETED deleted; $OTHERS other group memberships."
 exit "$EXIT_CODE"

@@ -53,6 +53,9 @@ SHARE=/usr/local/bin/impact-share-folder
 T="$SYS_ROOT_A/Big"
 FOLDERS=1200           # number of folders in the tree, each with four files
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -74,6 +77,9 @@ suite_setup() {
     state_of "$T" >"$TEST_SUITE_TMP/before.state"
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     sys_clean_slate
 }

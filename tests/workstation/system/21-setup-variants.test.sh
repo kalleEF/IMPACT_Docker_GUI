@@ -43,6 +43,9 @@ SETUP=/usr/local/bin/impact-workstation-setup
 CONF=/etc/impact/impact.conf
 RULES=/etc/ssh/sshd_config.d/60-impact.conf
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_storage_up
@@ -51,6 +54,9 @@ suite_setup() {
     sys_register_group research-team
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     rm -rf /srv/impact-test
     sys_clean_slate
@@ -317,10 +323,14 @@ test_storage_root_without_acls_is_refused() {
 # The "How to undo" lines of a first run, followed from top to bottom as
 # printed, remove everything the run created: the SSH rules come first and
 # the group comes last, after the folders that use it. Only the folders of
-# the administrator files stay (they hold the log of the run).
+# the administrator files stay (they hold the log of the run). The folder
+# /srv/impact, which the run created above MODEL_DIR, goes too: the state
+# afterwards equals the state before the run (a snapshot of the accounts,
+# the groups and the touched folders). (Before, /srv/impact stayed.)
 test_undo_lines_of_the_first_run_work_in_the_printed_order() {
     local line
     local -a commands=()
+    snapshot_take "$TEST_TMP/before" --content /etc/impact /etc/ssh/sshd_config.d /srv /mnt/disk_a /mnt/disk_b
     run_cmd sys_as_admin "$SETUP" --shared-roots "$SYS_ROOT_A,$SYS_ROOT_B" --admin-contact "$SYS_ADMIN_CONTACT"
     assert_status 0
     printf '%s\n' "$RUN_OUTPUT" >"$TEST_TMP/first-run-output"
@@ -328,8 +338,9 @@ test_undo_lines_of_the_first_run_work_in_the_printed_order() {
         sed -n -e 's/^  - [^:]*: \(sudo .*\)$/\1/p')
     assert_contains "${commands[0]}" '--remove-ssh-rules' "first undo line"
     assert_contains "${commands[${#commands[@]} - 1]}" 'groupdel impact' "last undo line"
-    assert_contains "$(printf '%s\n' "${commands[@]}")" 'sudo rmdir /srv/impact/models'
+    assert_contains "$(printf '%s\n' "${commands[@]}")" 'sudo rmdir /srv/impact/models'$'\n''sudo rmdir /srv/impact'$'\n'
     assert_contains "$(printf '%s\n' "${commands[@]}")" 'sudo rmdir /etc/impact'
+    assert_output_contains 'and the missing folders above it: /srv/impact (owner root, group root, mode 755)'
     for line in "${commands[@]}"; do
         run_cmd runuser -u "$SYS_ADMIN" -- bash -c "cd / && $line"
         if [[ "$RUN_STATUS" != 0 ]]; then
@@ -341,5 +352,76 @@ test_undo_lines_of_the_first_run_work_in_the_printed_order() {
     assert_missing /srv/impact/models
     assert_missing "$SYS_ROOT_A"
     assert_missing "$SYS_ROOT_B"
+    assert_missing /srv/impact
     assert_fails getent group "$SYS_GROUP"
+    snapshot_take "$TEST_TMP/after" --content /etc/impact /etc/ssh/sshd_config.d /srv /mnt/disk_a /mnt/disk_b
+    snapshot_assert_same "$TEST_TMP/before" "$TEST_TMP/after" "the state after every undo line of the first run"
+}
+
+# A later run that corrects the rights of an existing MODEL_DIR prints an
+# undo line that sets the previous mode exactly, also without the setgid
+# bit: "chmod 00755" (GNU chmod keeps the setgid bit of a folder under
+# "chmod 755"). Followed as printed, the folder is root:root 755 again.
+# (Before, the line was "chmod 755" and left the folder at 2755.)
+test_the_undo_line_of_a_corrected_folder_clears_the_setgid_bit() {
+    mkdir -p /srv/impact/models
+    chown root:root /srv/impact/models
+    chmod 755 /srv/impact/models
+    run_cmd sys_as_admin "$SETUP" --shared-roots "$SYS_ROOT_A" --admin-contact "$SYS_ADMIN_CONTACT"
+    assert_status 0
+    assert_file_facts /srv/impact/models 2750 root "$SYS_GROUP"
+    local line
+    line="$(sed -n -e 's/^  - Set the previous owner, group and mode of \/srv\/impact\/models again: \(sudo .*\)$/\1/p' <<<"$RUN_OUTPUT")"
+    assert_eq 'sudo chown root:root /srv/impact/models && sudo chmod 00755 /srv/impact/models' "$line" "the printed undo line"
+    run_cmd runuser -u "$SYS_ADMIN" -- bash -c "cd / && $line"
+    assert_status 0
+    assert_file_facts /srv/impact/models 755 root root
+}
+
+# GitHub's host keys and the undo lines of a later run. (1) The file is
+# missing before a run that changes a setting: the line that removes it
+# comes after the line that sets the previous values again (that line
+# writes the file again), so followed from top to bottom the file is gone
+# again, as before the run. (2) An older file with other content: the run
+# keeps it in /opt/impact/admin and its undo line puts it back, also after
+# the settings line; it never deletes it. (Before, the line "sudo rm" came
+# first in both cases, so the file stayed in case 1, and in case 2 it
+# deleted a file that the run had not created.)
+test_the_undo_lines_for_githubs_host_keys_restore_the_state_before() {
+    local hosts=/etc/impact/github_known_hosts line
+    local -a commands=()
+    run_cmd sys_as_admin "$SETUP" --shared-roots "$SYS_ROOT_A" --admin-contact "$SYS_ADMIN_CONTACT"
+    assert_status 0
+    # Case 1: no file before the run.
+    rm -f -- "$hosts"
+    run_cmd sys_as_admin "$SETUP" --port-max 8810
+    assert_status 0
+    mapfile -t commands < <(sed -n -e '/^How to undo:$/,/^[^ ]/p' <<<"$RUN_OUTPUT" | sed -n -e 's/^  - [^:]*: \(sudo .*\)$/\1/p')
+    assert_eq 'sudo impact-workstation-setup --port-max 8830' "${commands[0]}" "first undo line"
+    assert_eq "sudo rm $hosts" "${commands[1]}" "second undo line"
+    assert_output_contains "  - Then remove GitHub's host keys (there was no such file before this run): sudo rm $hosts"
+    for line in "${commands[@]}"; do
+        run_cmd runuser -u "$SYS_ADMIN" -- bash -c "cd / && $line"
+        assert_status 0
+    done
+    assert_missing "$hosts"
+    assert_eq 8830 "$(conf_value PORT_MAX)"
+    # Case 2: an older file with other content.
+    printf '%s\n' '# an older list of host keys' >"$hosts"
+    chmod 640 -- "$hosts"
+    cp -p -- "$hosts" "$TEST_TMP/older-hosts"
+    run_cmd sys_as_admin "$SETUP" --port-max 8810
+    assert_status 0
+    assert_success cmp -s "$WORKSTATION_DIR/etc/github_known_hosts" "$hosts"
+    mapfile -t commands < <(sed -n -e '/^How to undo:$/,/^[^ ]/p' <<<"$RUN_OUTPUT" | sed -n -e 's/^  - [^:]*: \(sudo .*\)$/\1/p')
+    assert_eq 'sudo impact-workstation-setup --port-max 8830' "${commands[0]}" "first undo line"
+    assert_matches "${commands[1]}" "^sudo cp -p /opt/impact/admin/github_known_hosts\\.before-[0-9]{8}T[0-9]{6}Z $hosts\$"
+    assert_output_not_contains "sudo rm $hosts"
+    for line in "${commands[@]}"; do
+        run_cmd runuser -u "$SYS_ADMIN" -- bash -c "cd / && $line"
+        assert_status 0
+    done
+    assert_success cmp -s "$TEST_TMP/older-hosts" "$hosts"
+    assert_file_facts "$hosts" 640 root root
+    rm -f /opt/impact/admin/github_known_hosts.before-*
 }

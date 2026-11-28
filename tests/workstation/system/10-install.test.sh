@@ -41,11 +41,17 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/testlib.sh"
 WATCHED=(/opt/impact /usr/local/bin /etc/impact /srv/impact /etc/ssh/sshd_config.d)
 LOG_FILE=/opt/impact/admin/log/impact-admin.log
 
+# suite_setup
+#   Runs once before the tests of this file: prepares the disposable
+#   system as the tests need it.
 suite_setup() {
     sys_clean_slate
     sys_admin_create
 }
 
+# suite_teardown
+#   Runs once after the tests of this file: removes everything that the
+#   file created, so the next file starts on a clean system.
 suite_teardown() {
     # Put the tool back, should the test that moves it have been aborted.
     if [[ -e /usr/bin/getfacl.impact-test-aside ]]; then

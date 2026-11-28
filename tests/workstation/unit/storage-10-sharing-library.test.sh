@@ -47,6 +47,9 @@
 # shellcheck source=../lib/testlib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/testlib.sh"
 
+# setup
+#   Runs before every test of this file, in the same process: loads the
+#   library of the working copy into the test.
 setup() {
     load_library
     # shellcheck source=../../../workstation/lib/impact-sharing.sh
@@ -174,13 +177,18 @@ test_folder_with_transition_account() {
         default:user::rwx default:group::rwx default:other::---)")"
 }
 
-# Each way a file can deviate from the shared rules gets its own reason word,
-# and a group with more rights than the owner is fine.
+# Each way a file can deviate from the shared rules gets its own reason word.
+# The group may execute a file exactly when its owner may: a data file that
+# is executable for the group deviates as well.
 test_file_reasons() {
     assert_eq '-' "$(classify_one f '' "$(record /s/f 1005 --- user::rw- group::rw- other::r--)")"
     assert_eq '-' "$(classify_one f '' "$(record /s/f 1005 --- user::rwx group::rwx other::r-x)")"
-    # The group may execute without the owner: no reason.
-    assert_eq '-' "$(classify_one f '' "$(record /s/f 1005 --- user::rw- group::rwx other::---)")"
+    # The group may execute without the owner: a deviation.
+    assert_eq 'access' "$(classify_one f '' "$(record /s/f 1005 --- user::rw- group::rwx other::---)")"
+    # An entry with execute that the mask hides is fine (a file created in
+    # a folder with a default ACL), a mask that allows execute is not.
+    assert_eq '-' "$(classify_one f '' "$(record /s/f 1005 --- user::rw- user:2002:rwx group::rwx mask::rw- other::r--)")"
+    assert_eq 'access' "$(classify_one f '' "$(record /s/f 1005 --- user::rw- user:2002:rwx group::rw- mask::rwx other::r--)")"
     assert_eq 'group' "$(classify_one f '' "$(record /s/f 2001 --- user::rw- group::rw- other::r--)")"
     assert_eq 'group,access' "$(classify_one f '' "$(record /s/f 2001 --- user::rw- group::r-- other::r--)")"
     # The owner may execute, the group not.
@@ -198,6 +206,11 @@ test_file_with_transition_account() {
     assert_eq 'user' "$(classify_one f present "$(record /s/f 1005 --- user::rw- group::rw- other::r--)")"
     assert_eq 'user' "$(classify_one f present "$(record /s/f 1005 --- user::rw- user:1001:r-- group::rw- mask::rw- other::r--)")"
     assert_eq '-' "$(classify_one f present "$(record /s/f 1005 --- user::rw- user:1001:rwx group::rwx mask::rw- other::r--)")"
+    # The transition entry with execute on a data file (the result of
+    # setfacl's "X" on an inherited ACL), and without execute on a file that
+    # its owner may execute.
+    assert_eq 'access,user' "$(classify_one f present "$(record /s/f 1005 --- user::rw- user:1001:rwx group::rwx mask::rwx other::r--)")"
+    assert_eq 'user' "$(classify_one f present "$(record /s/f 1005 --- user::rwx user:1001:rw- group::rwx mask::rwx other::r--)")"
     assert_eq 'user' "$(classify_one f absent "$(record /s/f 1005 --- user::rw- user:1001:rw- group::rw- mask::rw- other::r--)")"
     assert_eq '-' "$(classify_one f absent "$(record /s/f 1005 --- user::rw- group::rw- other::r--)")"
 }

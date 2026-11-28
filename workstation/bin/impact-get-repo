@@ -80,8 +80,9 @@
 #   4 the copy exists already, or another command works in the folder;
 #   5 no access (no key copy, the key or the repository refused by GitHub,
 #   or your account is no member of the shared group); 6 network problem;
-#   129, 130, 143 stopped by a signal (a closed session, Ctrl+C, a request
-#   to end; 128 plus the number of the signal).
+#   129, 130, 141, 143 stopped by a signal (a closed session, Ctrl+C, a
+#   closed output channel, a request to end; 128 plus the number of the
+#   signal).
 #   Besides the reasons listed above, the result line can name "ok" (done,
 #   where no other reason applies) and "failed" (any other failure).
 # =============================================================================

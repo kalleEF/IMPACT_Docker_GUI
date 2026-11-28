@@ -1,12 +1,14 @@
 #!/bin/bash
 # =============================================================================
-# 80-mask.test.sh: unit tests for impact_mask_text (impact-common.sh)
+# 80-mask.test.sh: unit tests for impact_mask_text and
+# impact_mask_output_start (impact-common.sh)
 #
 # Purpose
 #   Proves that the filter replaces network addresses, hardware addresses
 #   and host names, keeps the addresses that name no particular machine
 #   (127.0.0.1, 0.0.0.0, ::1, ::), and leaves ordinary text such as times,
-#   versions and port numbers alone.
+#   versions and port numbers alone; and that a command whose output goes
+#   through the filter still shows its last lines after a signal.
 #
 # Who runs it
 #   tests/workstation/run-tests.sh unit   (no special rights needed)
@@ -34,6 +36,9 @@
 # shellcheck source=../lib/testlib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/testlib.sh"
 
+# setup
+#   Runs before every test of this file, in the same process: loads the
+#   library of the working copy into the test.
 setup() {
     load_library
 }
@@ -141,4 +146,42 @@ test_many_lines_and_empty_input() {
     output="$(printf 'one 192.0.2.1\n\ntwo 192.0.2.2\n' | impact_mask_text)"
     assert_eq $'one <address>\n\ntwo <address>' "$output"
     assert_eq '' "$(printf '' | impact_mask_text)"
+}
+
+# A signal to the whole process group of a command whose output goes
+# through the masking filter (impact-check --mask), as Ctrl+C on a terminal
+# sends it: the filter ignores the signal and prints everything up to the
+# end, also the line "was interrupted". The signal TERM stands in for INT
+# here: bash starts background commands of a script with INT switched off.
+# (Before, the filter ended at once and the last lines were lost.)
+test_masked_output_keeps_its_last_lines_after_a_signal_to_the_group() {
+    local file="$TEST_TMP/masked" pid status=0 _
+    {
+        printf '#!/bin/bash\n# masked: a command made by a test\n#\n# Usage\n#   masked\n'
+        printf 'set -euo pipefail\n'
+        printf 'IMPACT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"\n'
+        printf 'source %q\n' "$WORKSTATION_DIR/lib/impact-common.sh"
+        printf 'impact_init "$IMPACT_SELF"\n'
+        printf 'impact_parse_args "" "" "" "$@"\n'
+        printf 'impact_mask_output_start\n'
+        printf 'echo "before the signal: 192.0.2.10"\n'
+        printf 'echo started >%q\n' "$TEST_TMP/started"
+        printf 'sleep 30 &\n'
+        printf 'wait "$!"\n'
+    } >"$file"
+    chmod 755 "$file"
+    # "setsid" gives the command a process group of its own; its number is
+    # the process number of the command.
+    setsid "$file" >"$TEST_TMP/masked.out" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 50); do
+        [[ -e "$TEST_TMP/started" ]] && break
+        sleep 0.1
+    done
+    assert_exists "$TEST_TMP/started"
+    kill -TERM -- "-$pid"
+    wait "$pid" || status=$?
+    assert_eq 143 "$status" "exit code after the signal"
+    assert_file_contains "$TEST_TMP/masked.out" 'before the signal: <address>'
+    assert_file_contains "$TEST_TMP/masked.out" 'was interrupted (signal TERM)'
 }

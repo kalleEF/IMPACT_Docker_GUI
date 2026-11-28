@@ -176,11 +176,12 @@ impact_users_default_home() {
 }
 
 # impact_users_record_state ACCOUNT
-#   Prints the state noted in the account record: "enrolled" or "removed".
-#   Prints "none" when the account has no record, "invalid" when the record
-#   cannot be used. Needs root rights.
-#   Result: 0 enrolled or removed; 1 no record; 2 invalid record (the causes
-#   are in IMPACT_ACCOUNT_RECORD_ERRORS).
+#   Prints the state noted in the account record: "enrolled", "enrolling"
+#   (impact-add-user stopped before the end of the enrolment) or
+#   "removed". Prints "none" when the account has no record, "invalid" when
+#   the record cannot be used. Needs root rights.
+#   Result: 0 enrolled, enrolling or removed; 1 no record; 2 invalid record
+#   (the causes are in IMPACT_ACCOUNT_RECORD_ERRORS).
 impact_users_record_state() {
     local status=0
     impact_account_record_load "$1" || status=$?
@@ -818,11 +819,36 @@ impact_users_docker_statement() {
     printf '%s\n' "Membership in the group docker gives the same power as root over this machine: a member can start a container that reads and changes every file, including the key copies of colleagues. Enrol only people you trust that far."
 }
 
-# impact_users_colleague_text ACCOUNT GITHUB_NAME FINGERPRINT
-#   Prints the message for a newly enrolled colleague. The settings must be
-#   loaded (the message names ADMIN_CONTACT).
+# impact_users_repository_names ACCOUNT FOLDER
+#   Prints the names of the working copies in FOLDER, the repository folder
+#   of the person (REPO_BASE), one per line and sorted: the folders directly
+#   inside it, as the GUI lists them, without hidden folders (a name that
+#   starts with ".") and without unfinished copies (a name that ends in
+#   ".partial"). FOLDER is read with the rights of the person, so a link
+#   placed there cannot make root read another place. Prints nothing when
+#   the folder is missing or cannot be read. Needs root rights.
+#   Example: mapfile -t names < <(impact_users_repository_names alice /home/alice/Repositories)
+impact_users_repository_names() {
+    local name
+    # find: -mindepth 1 -maxdepth 1 the entries directly inside, -type d
+    # folders only (never a link), -printf '%f\0' the name, ended by a
+    # zero byte (the one character no name can contain).
+    impact_run_as "$1" find "$2" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name '*.partial' -printf '%f\0' 2>/dev/null |
+        while IFS= read -r -d '' name; do
+            printf '%s\n' "$(impact_display "$name")"
+        done | LC_ALL=C sort || true
+}
+
+# impact_users_colleague_text ACCOUNT GITHUB_NAME FINGERPRINT [REPOSITORY...]
+#   Prints the message for an enrolled colleague. The settings must be
+#   loaded (the message names ADMIN_CONTACT). REPOSITORY... are the names
+#   of the working copies that the person's repository folder already holds
+#   (impact_users_repository_names), for a person who is brought back: the
+#   message then says that the list of repositories shows them again.
+#   Without them it says that the list is empty at first.
 impact_users_colleague_text() {
-    local account="$1" github="$2" print="$3"
+    local account="$1" github="$2" print="$3" names name
+    shift 3
     printf '%s\n' '----- text for the colleague, begin -----'
     printf '%s\n' "Hello $github,"
     printf '%s\n' ''
@@ -835,8 +861,21 @@ impact_users_colleague_text() {
     if [[ "$account" != "${github,,}" ]]; then
         printf '%s\n' "Your account name differs from your GitHub name: enter $account in the field \"workstation account\"."
     fi
-    printf '%s\n' 'The GUI logs in with the key of your PC; no password is needed. The list of'
-    printf '%s\n' 'repositories is empty at first: press "Add repository" to fetch a model.'
+    if (($# == 0)); then
+        printf '%s\n' 'The GUI logs in with the key of your PC; no password is needed. The list of'
+        printf '%s\n' 'repositories is empty at first: press "Add repository" to fetch a model.'
+    else
+        # Join the names with ", ". "${names:+, }" adds ", " only when
+        # names holds a name already.
+        names=''
+        for name in "$@"; do
+            names+="${names:+, }$name"
+        done
+        printf '%s\n' 'The GUI logs in with the key of your PC; no password is needed. Your working'
+        printf '%s\n' 'copies on the workstation are kept, and the list of repositories shows them'
+        printf '%s\n' "again: $names."
+        printf '%s\n' 'Press "Add repository" to fetch a further model.'
+    fi
     printf '%s\n' "If the fingerprint above differs from the one your GUI shows, do not continue and contact $(impact_contact_text)."
     printf '%s\n' "Questions: $(impact_contact_text)"
     printf '%s\n' '----- text for the colleague, end -----'
@@ -1116,19 +1155,25 @@ impact_users_save_and_remove_jobs() {
 #   Prints every file other than <home>/.ssh/authorized_keys from which sshd
 #   reads login keys for ACCOUNT ("AuthorizedKeysFile"; Ubuntu also reads
 #   ~/.ssh/authorized_keys2), as absolute paths, one per line. The tokens
-#   %h (home folder), %u (account name) and %% are replaced; a path without
-#   "/" in front is inside the home folder. Read-only; root.
+#   of sshd_config(5) are replaced: %h (home folder), %u (account name),
+#   %U (user number) and %% (one "%"); a path without "/" in front is
+#   inside the home folder. Read-only; root.
 impact_users_further_key_files() {
-    local account="$1" home="$2" settings value path
+    local account="$1" home="$2" settings value path uid
     local -a paths=()
     settings="$(impact_ssh_effective "$account" 2>/dev/null)" || return 0
+    uid="$(impact_account_uid "$account" 2>/dev/null)" || uid=''
     value="$(awk '$1 == "authorizedkeysfile" { $1 = ""; print }' <<<"$settings")"
     # "read -a" splits the value at blanks into the list "paths".
     read -r -a paths <<<"$value" || true
     for path in "${paths[@]}"; do
+        # "%%" first becomes the invisible character \x01, so that "%%h"
+        # stays the text "%h" and is not read as the token %h.
+        path="${path//%%/$'\x01'}"
         path="${path//%h/$home}"
         path="${path//%u/$account}"
-        path="${path//%%/%}"
+        path="${path//%U/$uid}"
+        path="${path//$'\x01'/%}"
         if [[ "$path" != /* ]]; then
             path="$home/$path"
         fi
