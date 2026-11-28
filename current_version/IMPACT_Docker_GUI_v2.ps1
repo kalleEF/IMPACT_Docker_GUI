@@ -1206,7 +1206,7 @@ function Show-ContainerManager {
     if ($isRunning) {
         $portDisplay = if ($State.Metadata.Recovered.Port) { ($State.Metadata.Recovered.Port -split '\s+')[0] } else { '8787' }
         $passDisplay = if ($State.Metadata.Recovered.Password) { $State.Metadata.Recovered.Password } else { $State.Password }
-        $hostDisplay = if ($State.ContainerLocation -eq 'LOCAL') { "http://localhost:$portDisplay" } else { "http://$($State.RemoteHostIp):$portDisplay" }
+        $hostDisplay = Get-ImpactSessionAddress -State $State -Port $portDisplay
         $maskedPass = [string]::new([char]0x2022, [Math]::Max($passDisplay.Length, 6))
         [System.Windows.Forms.MessageBox]::Show("Container '$($State.ContainerName)' already running.`n`nURL: $hostDisplay`nUser: rstudio`nPassword: $maskedPass","Container already running",'OK','Information') | Out-Null
         Write-Log "Resumed existing container $($State.ContainerName) at $hostDisplay" 'Info'
@@ -1255,13 +1255,29 @@ function Show-ContainerManager {
 
     $info = New-Object System.Windows.Forms.RichTextBox -Property @{
         Location = New-Object System.Drawing.Point(12,12)
-        Size = New-Object System.Drawing.Size(500,148)
+        Size = New-Object System.Drawing.Size(366,148)
         ReadOnly = $true
         BorderStyle = 'None'
         BackColor = $form.BackColor
     }
     Style-InfoBox -Box $info
     $form.Controls.Add($info)
+
+    # The address of the running session (spec 7.1): open it in the default browser, or
+    # copy it, for example to paste it into another browser. Update-InfoBox keeps the
+    # address in $uiState.Address and enables both buttons only while the container runs.
+    $btnOpen = New-Object System.Windows.Forms.Button -Property @{ Text='Open in browser'; Location=New-Object System.Drawing.Point(386,40); Size=New-Object System.Drawing.Size(126,32); Enabled=$false }
+    $btnCopy = New-Object System.Windows.Forms.Button -Property @{ Text='Copy address'; Location=New-Object System.Drawing.Point(386,80); Size=New-Object System.Drawing.Size(126,32); Enabled=$false }
+    Style-Button -Button $btnOpen -Variant 'secondary'
+    Style-Button -Button $btnCopy -Variant 'secondary'
+    $btnOpen.Add_Click({
+        if ($uiState.Address) {
+            try { Start-Process $uiState.Address } catch { Write-Log "The browser could not be opened: $($_.Exception.Message)" 'Warn' }
+        }
+    })
+    $btnCopy.Add_Click({ if ($uiState.Address) { [System.Windows.Forms.Clipboard]::SetText([string]$uiState.Address) } })
+    $form.Controls.Add($btnOpen)
+    $form.Controls.Add($btnCopy)
 
     $btnStart = New-Object System.Windows.Forms.Button -Property @{ Text='Start Container'; Location=New-Object System.Drawing.Point(90,170); Size=New-Object System.Drawing.Size(150,42); Enabled = -not $isRunning }
     $btnStop  = New-Object System.Windows.Forms.Button -Property @{ Text='Stop Container';  Location=New-Object System.Drawing.Point(280,170); Size=New-Object System.Drawing.Size(150,42); Enabled = $isRunning }
@@ -1288,7 +1304,7 @@ function Show-ContainerManager {
     # the screen is shared. This box reveals it when the user needs to read it.
     # $uiState is a hashtable so the event handlers below can change it (a plain
     # variable assigned inside a handler would only change a local copy).
-    $uiState = @{ ShowPassword = $false; Status = 'STOPPED' }
+    $uiState = @{ ShowPassword = $false; Status = 'STOPPED'; Address = $null }
     $chkShowPass = New-Object System.Windows.Forms.CheckBox -Property @{ Text='Show password'; Location=New-Object System.Drawing.Point(300,272); Size=New-Object System.Drawing.Size(200,22) }
     Style-CheckBox -CheckBox $chkShowPass
     $form.Controls.Add($chkShowPass)
@@ -1446,7 +1462,11 @@ function Show-ContainerManager {
             $passDisplay = ([string]::new([char]0x2022, 8)) + "   (tick 'Show password' to see it)"
         }
         $portDisplay = if ($State.Metadata.ActivePort) { $State.Metadata.ActivePort } elseif ($State.Metadata.Recovered.Port) { ($State.Metadata.Recovered.Port -split '\s+')[0] } else { '8787' }
-        $hostDisplay = if ($State.ContainerLocation -eq 'LOCAL') { "http://localhost:$portDisplay" } else { "http://$($State.RemoteHostIp):$portDisplay" }
+        $hostDisplay = Get-ImpactSessionAddress -State $State -Port $portDisplay
+        # The two address buttons work on this address, and only while the container runs.
+        $uiState.Address = $hostDisplay
+        $btnOpen.Enabled = ($Status -eq 'RUNNING')
+        $btnCopy.Enabled = ($Status -eq 'RUNNING')
 
         # Status indicator - large and prominent
         $info.SelectionFont = New-Object System.Drawing.Font('Segoe UI Semibold',11,[System.Drawing.FontStyle]::Bold)
@@ -2410,7 +2430,7 @@ function Show-ContainerManager {
         Update-InfoBox -Status 'RUNNING'
         Write-Log "Container $($State.ContainerName) started." 'Info'
 
-        $hostDisplay = if ($State.ContainerLocation -eq 'LOCAL') { "http://localhost:$($State.Metadata.ActivePort)" } else { "http://$($State.RemoteHostIp):$($State.Metadata.ActivePort)" }
+        $hostDisplay = Get-ImpactSessionAddress -State $State -Port $State.Metadata.ActivePort
         # F85: never print the password to the console (it stays visible during screen-sharing).
         Write-Host "Container ready: $hostDisplay (user: rstudio, password: the one you entered at login)" -ForegroundColor Green
     }

@@ -4613,6 +4613,94 @@ function Restart-ImpactTunnel {
     return Start-ImpactTunnel -KeyFile $KeyFile -PcPort $port -WorkstationPort ([int]$Record['WorkstationPort']) -Account $Record['Account'] -Address $Record['Address'] -SshPort $SshPort -ContainerId $Record['ContainerId'] -ContainerName $Record['ContainerName'] -SshExe $SshExe
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  The address of a session (spec 7.4)
+# ══════════════════════════════════════════════════════════════════════════════
+
+function ConvertTo-ImpactShortName {
+    <#
+    .SYNOPSIS
+        The short name of a model in the address (spec 7.4).
+    .DESCRIPTION
+        The short_name of docker_setup/impact_model.json when it is valid (lower-case
+        letters, digits and hyphens, 1 to 30 characters, no hyphen at either end).
+        Otherwise derived from the folder name: lower case; every run of other characters
+        becomes one hyphen; hyphens at both ends are removed; a name longer than 30
+        characters is cut to 25 and completed with '-' and a code of four characters from
+        the folder name, so two long names stay apart. 'model' when nothing is left.
+    .PARAMETER FolderName
+        The name of the repository folder.
+    .PARAMETER ShortName
+        short_name from impact_model.json, when the file has one.
+    #>
+    param([string]$FolderName, [string]$ShortName)
+    if ($ShortName -and $ShortName -cmatch '^[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?\z') { return $ShortName }
+    $name = ([string]$FolderName).ToLowerInvariant() -replace '[^a-z0-9]+', '-'
+    $name = $name.Trim('-')
+    if (-not $name) { return 'model' }
+    if ($name.Length -gt 30) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([string]$FolderName)) } finally { $sha.Dispose() }
+        $code = (($hash[0..1] | ForEach-Object { $_.ToString('x2') }) -join '')
+        $name = $name.Substring(0, 25).TrimEnd('-') + '-' + $code
+    }
+    return $name
+}
+
+function Get-ImpactModelShortName {
+    <#
+    .SYNOPSIS
+        The short name of the selected repository, read once per repository and kept in
+        $State.Metadata (LOCAL: the file on the PC; REMOTE: the file on the workstation,
+        read over SSH).
+    #>
+    param([pscustomobject]$State)
+    $folder = if ($State.ContainerLocation -eq 'LOCAL') { $State.Paths.LocalRepo } else { $State.Paths.RemoteRepo }
+    if ($State.Metadata['ShortNameFor'] -and [string]::Equals([string]$State.Metadata['ShortNameFor'], [string]$folder, [System.StringComparison]::Ordinal) -and $State.Metadata['ShortName']) {
+        return [string]$State.Metadata['ShortName']
+    }
+    $json = $null
+    try {
+        if ($State.ContainerLocation -eq 'LOCAL') {
+            $file = Join-Path (Join-Path ([string]$folder) 'docker_setup') 'impact_model.json'
+            if (Test-Path -LiteralPath $file) { $json = Get-Content -Raw -LiteralPath $file -ErrorAction Stop }
+        } elseif ($folder) {
+            $remoteHost = Get-RemoteHostString -State $State
+            $target = ConvertTo-PosixShellLiteral -Value "$folder/docker_setup/impact_model.json"
+            $json = (& ssh -n -i $State.Paths.SshPrivate -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 $remoteHost "cat $target 2>/dev/null") -join "`n"
+        }
+    } catch { $json = $null }
+    $fromFile = $null
+    if ($json) { try { $fromFile = [string](($json | ConvertFrom-Json -ErrorAction Stop).short_name) } catch { $fromFile = $null } }
+    $short = ConvertTo-ImpactShortName -FolderName $State.SelectedRepo -ShortName $fromFile
+    $State.Metadata['ShortName'] = $short
+    $State.Metadata['ShortNameFor'] = [string]$folder
+    return $short
+}
+
+function Get-ImpactSessionAddress {
+    <#
+    .SYNOPSIS
+        The address of a running session (spec 7.4):
+          LOCAL                 http://<short name>.local.impact.localhost:<port>
+          REMOTE with a tunnel  http://<short name>.remote.impact.localhost:<PC port>
+          REMOTE direct         http://<workstation address>:<port>
+        The browsers open names below .localhost on this PC without any set-up; the plain
+        forms http://localhost:<port> and http://127.0.0.1:<port> keep working.
+    .PARAMETER Port
+        The port of the container (LOCAL), or of the workstation (REMOTE direct).
+    .PARAMETER ShortName
+        The short name; read with Get-ImpactModelShortName when not given.
+    #>
+    param([pscustomobject]$State, [string]$Port, [string]$ShortName)
+    if ($State.ContainerLocation -ne 'LOCAL' -and -not $State.Metadata['TunnelPcPort']) {
+        return "http://$($State.RemoteHostIp):$Port"
+    }
+    if (-not $ShortName) { $ShortName = Get-ImpactModelShortName -State $State }
+    if ($State.ContainerLocation -eq 'LOCAL') { return "http://$ShortName.local.impact.localhost:$Port" }
+    return "http://$ShortName.remote.impact.localhost:$($State.Metadata['TunnelPcPort'])"
+}
+
 function Get-ImpactWorkstationPrefill {
     <#
     .SYNOPSIS
@@ -5652,6 +5740,7 @@ Export-ModuleMember -Function @(
     'Select-Location'
     'Get-ImpactDefaultAccountName'
     'Set-ImpactDockerContext'
+    'Get-ImpactSessionAddress'
     'Get-ImpactRemoteSiteInfo'
     'Show-ImpactKeyNotEnrolledDialog'
     'Get-ImpactAdminContactText'

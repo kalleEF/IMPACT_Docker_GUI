@@ -61,6 +61,7 @@
         'Select-Location'
         'Get-ImpactDefaultAccountName'
         'Set-ImpactDockerContext'
+        'Get-ImpactSessionAddress'
         'Get-ImpactRemoteSiteInfo'
         'Show-ImpactKeyNotEnrolledDialog'
         'Get-ImpactAdminContactText'

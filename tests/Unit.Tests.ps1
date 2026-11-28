@@ -4742,3 +4742,38 @@ Describe 'Tunnel: argument string, identity rule and failure kinds' -Tag Unit {
         }
     }
 }
+
+Describe 'Short name and address of a session (spec 7.4)' -Tag Unit {
+    It 'Takes a valid short_name and derives one from the folder name otherwise' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            ConvertTo-ImpactShortName -FolderName 'IMPACTncd_Germany' -ShortName 'glp' | Should -BeExactly 'glp'
+            ConvertTo-ImpactShortName -FolderName 'IMPACTncd_Germany' | Should -BeExactly 'impactncd-germany'
+            ConvertTo-ImpactShortName -FolderName '__My  Model (copy)__' | Should -BeExactly 'my-model-copy'
+            ConvertTo-ImpactShortName -FolderName 'X' -ShortName 'Not Valid' | Should -BeExactly 'x'
+            ConvertTo-ImpactShortName -FolderName '___' | Should -BeExactly 'model'
+            $long = ConvertTo-ImpactShortName -FolderName 'A_very_long_repository_name_for_a_model_2026'
+            $long.Length | Should -BeLessOrEqual 30
+            $long | Should -Match '^a-very-long-repository-na?-?[0-9a-f]{4}$'
+            $long | Should -Not -Be (ConvertTo-ImpactShortName -FolderName 'A_very_long_repository_name_for_a_model_2027')
+        }
+    }
+
+    It 'Builds the LOCAL, the REMOTE tunnel and the REMOTE direct address' {
+        $local = New-TestSessionState -Location 'LOCAL'
+        Get-ImpactSessionAddress -State $local -Port '8787' -ShortName 'base' | Should -BeExactly 'http://base.local.impact.localhost:8787'
+        $remote = New-TestSessionState -Location 'REMOTE@192.0.2.10'
+        Get-ImpactSessionAddress -State $remote -Port '8801' -ShortName 'base' | Should -BeExactly 'http://192.0.2.10:8801'
+        $remote.Metadata['TunnelPcPort'] = 18788
+        Get-ImpactSessionAddress -State $remote -Port '8801' -ShortName 'base' | Should -BeExactly 'http://base.remote.impact.localhost:18788'
+    }
+
+    It 'Reads short_name from docker_setup/impact_model.json of a LOCAL repository once' {
+        $repo = Join-Path $TestDrive ('repo-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        New-Item -ItemType Directory -Path (Join-Path $repo 'docker_setup') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $repo 'docker_setup/impact_model.json') -Value '{ "setup_version": 2, "short_name": "glp" }'
+        $state = New-TestSessionState -Location 'LOCAL'
+        $state.Paths.LocalRepo = $repo
+        Get-ImpactSessionAddress -State $state -Port '8787' | Should -BeExactly 'http://glp.local.impact.localhost:8787'
+        $state.Metadata['ShortName'] | Should -BeExactly 'glp'
+    }
+}
