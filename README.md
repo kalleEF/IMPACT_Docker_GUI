@@ -40,6 +40,8 @@ A Windows tool for building, starting and stopping **IMPACT NCD Germany** RStudi
 | `tests/` | Pester test suites (Unit, Integration, DockerSsh, ImageValidation, RemoteE2E, Preflight), the test runner `Invoke-Tests.ps1`, helpers and test container Dockerfiles |
 | `docker_setup/` | Reference copy of the folder `docker_setup` that every model repository carries: the Dockerfiles and the start-up scripts of the model images (see `docker_setup/REFERENCE.md` and `docker_setup/README.md`) |
 | `tests/docker_setup/` | Tests of `docker_setup/` with real containers (bash and Docker, no Pester): `run-tests.sh` and `check-the-tests.sh` |
+| `workstation/` | Bash commands for the administrator of the shared Linux workstation used in REMOTE mode (accounts, keys, shared storage, health check), with `install.sh`, `uninstall.sh` and `build-archive.sh` (see `workstation/README.md`) |
+| `tests/workstation/` | Tests of `workstation/` (plain bash): unit and system tests and an end-to-end scenario (see `tests/workstation/README.md`) |
 | `documentation/` | User guide, technical documentation, testing guide, known bugs |
 | `.github/workflows/test.yml` | GitHub Actions CI |
 | `.gitattributes` | Keeps the `.bat` files with Windows (CRLF) line endings |

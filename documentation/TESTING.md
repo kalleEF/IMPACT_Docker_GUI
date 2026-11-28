@@ -78,10 +78,11 @@ together accept every possible call; see [Writing new tests](#writing-new-tests)
 | 5 | `tests/RemoteE2E.Tests.ps1` | `RemoteE2E` | Full SSH to workstation to Docker flow (Docker-out-of-Docker): clone, build, start, RStudio, `global.R`, the production SSH setup and `GIT_SSH_COMMAND`, and with a token GitHub auth and `git pull` over SSH | Ubuntu | Docker, internet, Docker socket |
 | - | `tests/Preflight.Tests.ps1` | `Preflight` | Quick checks run by `Invoke-Tests.ps1` before suites 3 to 5; in CI only before ImageValidation and RemoteE2E: Docker reachable, git and GitHub reachable, `ssh-keygen` present, test keys usable, temp folder writable | Ubuntu | Docker, git, `ssh-keygen`, access to github.com |
 | - | `tests/docker_setup/run-tests.sh` and `tests/docker_setup/check-the-tests.sh` | none (bash scripts, not Pester) | The start-up scripts of the model images in `docker_setup/`, with real containers: user and group numbers, that nothing in a mounted folder changes, the ready marker, the RStudio sign-in, R sessions, git and GitHub's host keys; and a check that the tests notice fourteen deliberate mistakes. See [docker_setup tests](#docker_setup-tests-bash-and-docker) | Ubuntu | A Linux computer with Docker and bash; internet on the first run |
+| - | `tests/workstation/run-tests.sh` and `tests/workstation/scenario.sh` | none (bash scripts, not Pester) | The workstation commands in `workstation/`: unit tests of the library, system tests of each command as root at its real place (normal run, `--dry-run`, second run, wrong input), and one end-to-end scenario from the untouched machine to the removal of the commands. See [Workstation command tests](#workstation-command-tests-bash) | Ubuntu 22.04 or 24.04 | bash; root and a disposable machine for the system tests and the scenario; Docker for a few system tests |
 
 The number of tests changes often; the runner prints the counts per suite.
-`Invoke-Tests.ps1` runs only the Pester suites; the docker_setup tests have their own
-scripts.
+`Invoke-Tests.ps1` runs only the Pester suites; the docker_setup tests and the workstation
+command tests have their own scripts.
 
 ### LOCAL vs REMOTE coverage
 
@@ -299,6 +300,25 @@ never change the repository.
 
 ---
 
+### Workstation command tests (bash)
+
+The folder `workstation/` holds the bash commands for the administrator of the shared Linux
+workstation (REMOTE mode). Their tests are plain bash scripts in `tests/workstation/`;
+`tests/workstation/README.md` explains them in detail, for a reader who has not written tests
+in bash before.
+
+```bash
+bash tests/workstation/run-tests.sh unit                                     # anywhere, as any account; changes nothing
+sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/run-tests.sh system  # only on a disposable machine
+sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh          # only on a disposable machine
+```
+
+The system tests and the scenario change the machine: they create accounts, groups and files
+at the real places. They need root and refuse to start unless `IMPACT_TEST_DISPOSABLE=yes` is
+set. Run them only on a machine that is thrown away afterwards, for example a CI runner or a
+virtual machine, never on the real workstation. The tests that need a Docker daemon are
+reported as `skip` on a machine without one.
+
 ## Environment variables
 
 | Variable | Used by | Purpose |
@@ -332,7 +352,8 @@ never change the repository.
 
 ## CI: GitHub Actions
 
-Workflow: `.github/workflows/test.yml`.
+Workflows: `.github/workflows/test.yml` (the GUI and `docker_setup/`) and
+`.github/workflows/workstation-tests.yml` (the workstation commands, see below).
 
 **Triggers:**
 
@@ -373,6 +394,15 @@ this step red, because a mutant counts as caught when the tests named for it fai
 step adds about 18 minutes, and pushes that change these files are rare.
 
 **Re-run with debug logging:** when a job is re-run on GitHub with *Enable debug logging*, Pester 6 also prints the verbose and debug messages written inside the test files (`Write-Verbose`, `Write-Debug`, and the `VERBOSE:` lines of `Import-Module`), so the test log gets much longer. The test results stay the same. This is Pester's setting `Output.CIDebugOutput` (default `Auto`); `$config.Output.CIDebugOutput = 'None'` in a Pester step of the workflow switches it off.
+
+**The workstation commands** have their own workflow, `workstation-tests.yml`, with one job
+`workstation-commands` on `ubuntu-22.04` (the Ubuntu release of the workstation). It runs on a
+push to `main` or `dev-v2.1` and on a pull request when a file below `workstation/` or
+`tests/workstation/`, or the workflow file itself, changed, and by hand. In order: shellcheck
+0.9.0, the unit tests as the runner's own account, the system tests and the scenario as root
+(the runner is thrown away afterwards), and the scenario once more with the commands from the
+delivery archive that `workstation/build-archive.sh` builds. The logs and the archive are
+uploaded as a file of the job. 60 min timeout. No token needed.
 
 ### Why Windows and Ubuntu
 

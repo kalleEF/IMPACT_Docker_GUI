@@ -1,0 +1,221 @@
+# =============================================================================
+# GitHub Actions: tests of the IMPACT workstation commands
+#
+# What this is
+#   A GitHub Actions workflow with one job. GitHub Actions is GitHub's service
+#   that runs commands on a fresh virtual machine (a "runner") whenever
+#   something happens in the repository, for example a push. A workflow file
+#   lies in .github/workflows/ of the repository and is written in YAML: a
+#   text format in which indentation (two spaces per level) shows what
+#   belongs to what, "key: value" sets a value, and a line that starts with
+#   "- " is one entry of a list. Text after "#" is a comment.
+#
+#   This workflow is separate from test.yml, so that it runs only when the
+#   workstation commands (workstation/) or their tests (tests/workstation/)
+#   change. It needs no secret and no access token.
+#
+# What the job does, in order
+#   shellcheck on all scripts, the unit tests (as a normal account), the
+#   system tests (as root), the end-to-end scenario (as root), and the
+#   scenario once more from the delivery archive that build-archive.sh
+#   builds. The runner is thrown away afterwards, which is why the tests that
+#   change the machine may run there (IMPACT_TEST_DISPOSABLE=yes).
+#
+# Which runner, and why
+#   runs-on: ubuntu-22.04. The workstation runs Ubuntu 22.04.5 LTS with
+#   OpenSSH 8.9p1, so the runner with the same Ubuntu release is the closest
+#   test machine. Checked on 24 November 2026: the GitHub-hosted Linux x64
+#   labels are ubuntu-latest, ubuntu-26.04, ubuntu-24.04 and ubuntu-22.04
+#   (plus ubuntu-22.04-arm, ubuntu-24.04-arm, ubuntu-26.04-arm for ARM
+#   processors, and ubuntu-slim for light jobs); ubuntu-latest moved from
+#   24.04 to 26.04 in October and November 2026. So ubuntu-latest is no
+#   longer close to the workstation, and ubuntu-22.04 is named exactly.
+#   When GitHub retires the label ubuntu-22.04, change it to ubuntu-24.04:
+#   the commands support Ubuntu 24.04 as well.
+# =============================================================================
+
+# The name shown in the list of workflows on GitHub.
+name: Workstation commands
+
+# "on" says when the workflow runs.
+on:
+  # On a push to these branches, when files of the workstation commands,
+  # their tests or this workflow changed.
+  push:
+    branches: [dev-v2.1, main]
+    paths:
+      - 'workstation/**'
+      - 'tests/workstation/**'
+      - '.github/workflows/workstation-tests.yml'
+  # On a pull request with such changes.
+  pull_request:
+    paths:
+      - 'workstation/**'
+      - 'tests/workstation/**'
+      - '.github/workflows/workstation-tests.yml'
+  # By hand: the tab "Actions" on GitHub shows a button "Run workflow".
+  workflow_dispatch:
+
+# The job only reads the repository; it needs no further rights on GitHub.
+permissions:
+  contents: read
+
+jobs:
+  workstation-commands:
+    # The title of the job on GitHub.
+    name: 'Workstation commands: shellcheck, unit, system, scenario'
+    # The kind of machine; see "Which runner, and why" at the top.
+    runs-on: ubuntu-22.04
+    # A safety limit: a job that hangs is stopped after this many minutes.
+    timeout-minutes: 60
+
+    # "steps" run one after the other on the same machine. Each step either
+    # uses a ready-made action ("uses:") or runs shell commands ("run:").
+    # A step that ends with an exit code other than 0 marks the job as
+    # failed, and the later steps are skipped unless their "if:" says
+    # otherwise.
+    steps:
+      # Step 1: put a copy of the repository on the runner. The commands of
+      # the later steps run in that copy.
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      # Step 2: print the facts of the machine, so a reader of the log knows
+      # what the tests ran on. Nothing is changed.
+      - name: Show the machine
+        run: |
+          cat /etc/os-release
+          bash --version | head -n 1
+          ssh -V
+          git --version
+          docker version || true
+          findmnt -T /mnt || true
+
+      # Step 3: the packages that the commands need besides a default Ubuntu
+      # installation (see workstation/README.md), and the SSH server, which
+      # is not part of every runner image. "sudo" runs a command as root;
+      # the runner account may do that without a password.
+      - name: Install the packages the commands need
+        run: |
+          sudo apt-get update -q
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl git curl openssh-server python3
+          sudo systemctl enable --now ssh
+
+      # Step 4: make the SSH server look like the workstation's before the
+      # IMPACT rules: password login on, and no rule files in
+      # /etc/ssh/sshd_config.d. Some runner images switch password login
+      # off there or in sshd_config; the tests prove with a password login
+      # that the IMPACT rules leave accounts outside the group unchanged, so
+      # they need it on. The files are moved aside, never deleted.
+      - name: Give the SSH server the settings of the workstation
+        run: |
+          sudo mkdir -p /root/sshd_config.d.moved-aside
+          if compgen -G '/etc/ssh/sshd_config.d/*.conf' >/dev/null; then
+            sudo mv /etc/ssh/sshd_config.d/*.conf /root/sshd_config.d.moved-aside/
+          fi
+          # Turn an explicit "PasswordAuthentication no" into a comment.
+          sudo sed -i -E 's/^([[:space:]]*PasswordAuthentication[[:space:]]+no)/# \1/I' /etc/ssh/sshd_config
+          sudo sshd -t
+          sudo systemctl restart ssh
+          sudo sshd -T -C user=nobody,host=127.0.0.1,addr=127.0.0.1 | grep -E '^(passwordauthentication|include) ' || true
+
+      # Step 5: Docker as on the workstation: Docker Engine from Docker's own
+      # apt source (package docker-ce), version 28.3.3 or newer (needed for
+      # ACCESS_MODE=tunnel), started with the machine. When the runner image
+      # has such a Docker already, nothing is installed. Otherwise the
+      # commands of Docker's installation guide for Ubuntu run
+      # (https://docs.docker.com/engine/install/ubuntu/).
+      - name: Make Docker match the workstation
+        run: |
+          version="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+          source="$(dpkg-query -W -f '${Package}' docker-ce 2>/dev/null || true)"
+          # "sort -V" orders version numbers; the older one comes first.
+          if [ "$source" = docker-ce ] && [ -n "$version" ] &&
+             [ "$(printf '%s\n%s\n' 28.3.3 "$version" | sort -V | head -n 1)" = 28.3.3 ]; then
+            echo "Docker $version from the package docker-ce is installed; nothing to do."
+          else
+            echo "Installing docker-ce from Docker's apt source (found: '${version:-none}', package '${source:-none}')."
+            for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc \
+                       moby-engine moby-cli moby-buildx moby-compose moby-containerd moby-runc; do
+              sudo apt-get remove -y -q "$pkg" >/dev/null 2>&1 || true
+            done
+            sudo install -m 0755 -d /etc/apt/keyrings
+            sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+            sudo chmod a+r /etc/apt/keyrings/docker.asc
+            . /etc/os-release
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" |
+              sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+            sudo apt-get update -q
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker-ce docker-ce-cli containerd.io
+          fi
+          sudo systemctl enable --now docker
+          sudo docker version --format 'Docker server {{.Server.Version}}'
+          # A small image for the tests that start containers. It comes from
+          # the public mirror of Docker's official images.
+          sudo docker pull --quiet public.ecr.aws/docker/library/busybox:1.36
+
+      # Step 6: shellcheck reads every script and reports mistakes that bash
+      # accepts (for example a variable without quotes). The files are kept
+      # clean with shellcheck 0.9.0; Ubuntu 22.04 packages the older 0.8.0,
+      # so this step runs version 0.9.0 from the image that the author of
+      # shellcheck publishes.
+      - name: shellcheck (version 0.9.0)
+        run: |
+          sudo docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.9.0 -x -s bash \
+            workstation/bin/* workstation/*.sh workstation/lib/*.sh \
+            tests/workstation/*.sh tests/workstation/lib/*.sh tests/workstation/unit/*.sh tests/workstation/system/*.sh
+
+      # Step 7: the unit tests. They need no root rights and run as the
+      # runner's own account, which also proves that.
+      - name: Unit tests
+        run: bash tests/workstation/run-tests.sh unit
+
+      # Step 8: the system tests run the real commands as root at their real
+      # places. IMPACT_TEST_DISPOSABLE=yes confirms that the machine may be
+      # changed; the runner is thrown away after the job. "tee" shows the
+      # output in the log and keeps a copy for step 11.
+      - name: System tests
+        run: |
+          mkdir -p ci-logs
+          sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/run-tests.sh system 2>&1 | tee ci-logs/system.log
+          # "PIPESTATUS[0]" is the exit code of the first command of the
+          # line above (the tests), not of tee.
+          exit "${PIPESTATUS[0]}"
+
+      # Step 9: the end-to-end scenario, also when the system tests failed
+      # ("!cancelled()": run unless the whole job was cancelled).
+      - name: Scenario
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p ci-logs
+          sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh 2>&1 | tee ci-logs/scenario.log
+          exit "${PIPESTATUS[0]}"
+
+      # Step 10: build the delivery archive as the administrator receives
+      # it, check its checksum, unpack it, and run the scenario again with
+      # the commands installed from the unpacked archive.
+      - name: Scenario from the delivery archive
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p ci-logs delivery
+          bash workstation/build-archive.sh --output-dir delivery | tee ci-logs/build-archive.log
+          cd delivery
+          sha256sum -c impact-workstation-*.tar.gz.sha256
+          tar -xzf impact-workstation-*.tar.gz
+          cd ..
+          sudo env IMPACT_TEST_DISPOSABLE=yes bash tests/workstation/scenario.sh \
+            --from "$(ls -d "$PWD"/delivery/impact-workstation-*/)" 2>&1 | tee ci-logs/scenario-archive.log
+          exit "${PIPESTATUS[0]}"
+
+      # Step 11: keep the logs and the archive as a downloadable file of the
+      # job ("artifact"), also when a step failed ("always()").
+      - name: Keep the logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: workstation-test-logs
+          path: |
+            ci-logs/
+            delivery/*.tar.gz
+            delivery/*.sha256
+          if-no-files-found: ignore
