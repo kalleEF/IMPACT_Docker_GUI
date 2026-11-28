@@ -1278,6 +1278,21 @@ function Show-ContainerManager {
     $btnCopy.Add_Click({ if ($uiState.Address) { [System.Windows.Forms.Clipboard]::SetText([string]$uiState.Address) } })
     $form.Controls.Add($btnOpen)
     $form.Controls.Add($btnCopy)
+    # REMOTE: set up the connection to the running container again (spec 7.3): the checked
+    # old tunnel is ended and a new one starts on the same PC port, so the address stays.
+    $btnReconnect = New-Object System.Windows.Forms.Button -Property @{ Text='Reconnect'; Location=New-Object System.Drawing.Point(386,120); Size=New-Object System.Drawing.Size(126,32); Enabled=$false; Visible=($State.ContainerLocation -ne 'LOCAL') }
+    Style-Button -Button $btnReconnect -Variant 'secondary'
+    $btnReconnect.Add_Click({
+        $wsPort = Get-ImpactSessionWorkstationPort -State $State
+        if ($wsPort -le 0) { return }
+        $lblStatus.Text = 'Connecting to the workstation...'
+        $tun = Start-ImpactSessionTunnel -State $State -WorkstationPort $wsPort
+        $lblStatus.Text = ''
+        if (-not $tun.Ok) { [System.Windows.Forms.MessageBox]::Show($tun.Message, 'Not connected', 'OK', 'Warning') | Out-Null }
+        elseif ($tun.PortChanged) { [System.Windows.Forms.MessageBox]::Show("The address changed: the port that this model used on this PC was taken by another program. The new address is shown in the window.", 'New address', 'OK', 'Information') | Out-Null }
+        Update-InfoBox -Status $uiState.Status
+    })
+    $form.Controls.Add($btnReconnect)
 
     $btnStart = New-Object System.Windows.Forms.Button -Property @{ Text='Start Container'; Location=New-Object System.Drawing.Point(90,170); Size=New-Object System.Drawing.Size(150,42); Enabled = -not $isRunning }
     $btnStop  = New-Object System.Windows.Forms.Button -Property @{ Text='Stop Container';  Location=New-Object System.Drawing.Point(280,170); Size=New-Object System.Drawing.Size(150,42); Enabled = $isRunning }
@@ -1314,6 +1329,14 @@ function Show-ContainerManager {
     $txtPort = New-Object System.Windows.Forms.TextBox -Property @{ Location=New-Object System.Drawing.Point(136,302); Size=New-Object System.Drawing.Size(90,24); Text=$defaultPort }
     Style-Label -Label $lblPort
     Style-TextBox -TextBox $txtPort
+    # REMOTE through the tunnel (spec 7.1): the workstation port is chosen automatically at
+    # Start, and the box only shows it. The port on this PC is part of the address.
+    $tunnelMode = ((Get-ImpactAccessMode -State $State) -eq 'tunnel')
+    if ($tunnelMode) {
+        $lblPort.Text = 'Workstation port'
+        $txtPort.ReadOnly = $true
+        $txtPort.Text = if ($State.Metadata.Recovered.Port) { [string]$State.Metadata.Recovered.Port } else { '(automatic)' }
+    }
     $toolTip = New-Object System.Windows.Forms.ToolTip
     $toolTip.SetToolTip($txtPort, 'RStudio Server port. Valid range: 8787-8799.')
     $lblPortError = New-Object System.Windows.Forms.Label -Property @{ Text=''; Location=New-Object System.Drawing.Point(136,326); Size=New-Object System.Drawing.Size(200,14) }
@@ -1465,12 +1488,19 @@ function Show-ContainerManager {
         $hostDisplay = Get-ImpactSessionAddress -State $State -Port $portDisplay
         # The two address buttons work on this address, and only while the container runs.
         $uiState.Address = $hostDisplay
-        $btnOpen.Enabled = ($Status -eq 'RUNNING')
-        $btnCopy.Enabled = ($Status -eq 'RUNNING')
+        # Through the tunnel the address works only while the tunnel is up (spec 7.1:
+        # the state "RUNNING, not connected").
+        $notConnected = ($Status -eq 'RUNNING' -and (Get-ImpactAccessMode -State $State) -eq 'tunnel' -and -not $State.Metadata['TunnelPcPort'])
+        $btnOpen.Enabled = ($Status -eq 'RUNNING' -and -not $notConnected)
+        $btnCopy.Enabled = ($Status -eq 'RUNNING' -and -not $notConnected)
+        $btnReconnect.Enabled = ($Status -eq 'RUNNING' -and (Get-ImpactAccessMode -State $State) -eq 'tunnel')
 
         # Status indicator - large and prominent
         $info.SelectionFont = New-Object System.Drawing.Font('Segoe UI Semibold',11,[System.Drawing.FontStyle]::Bold)
-        if ($Status -eq 'RUNNING') {
+        if ($Status -eq 'RUNNING' -and $notConnected) {
+            $info.SelectionColor = $palette.Danger
+            $info.AppendText("$([char]0x25CF)  RUNNING, not connected (press Reconnect)`n")
+        } elseif ($Status -eq 'RUNNING') {
             $info.SelectionColor = $palette.Success
             $info.AppendText("$([char]0x25CF)  RUNNING`n")
         } elseif ($Status -eq 'UNKNOWN') {
@@ -1531,7 +1561,34 @@ function Show-ContainerManager {
     # 'Docker Not Reachable' box. ['DockerReachable'] returns $null (not an error under
     # StrictMode) if the key was never set.
     $dockerUnreachable = ($State.Metadata['DockerReachable'] -eq $false)
+    # A container that runs already (REMOTE through the tunnel): use its tunnel when this
+    # PC has a good one (spec 7.3: process identity, and RStudio answers through it).
+    if ($isRunning -and (Get-ImpactAccessMode -State $State) -eq 'tunnel') {
+        $knownTunnel = Find-ImpactTunnelRecord -Address $State.RemoteHostIp -Account $State.RemoteUser -ContainerName $State.ContainerName
+        $State.Metadata['TunnelRecord'] = $knownTunnel
+        $State.Metadata['TunnelPcPort'] = $null
+        if ($knownTunnel -and (Test-ImpactSessionTunnel -State $State)) { $State.Metadata['TunnelPcPort'] = [int]$knownTunnel['PcPort'] }
+    }
     Update-InfoBox -Status ($(if($isRunning){'RUNNING'}elseif($dockerUnreachable){'UNKNOWN'}else{'STOPPED'}))
+
+    # While the window is open, the tunnel is checked every 45 seconds (spec 7.3). When it
+    # is no longer good, IMPACT sets it up again by itself once the workstation answers.
+    $tunnelTimer = New-Object System.Windows.Forms.Timer
+    $tunnelTimer.Interval = 45000
+    $tunnelTimer.Add_Tick({
+        if (-not $State.Metadata.ContainerRunning -and $uiState.Status -ne 'RUNNING') { return }
+        if ((Get-ImpactAccessMode -State $State) -ne 'tunnel') { return }
+        if ($State.Metadata['TunnelPcPort'] -and (Test-ImpactSessionTunnel -State $State)) { return }
+        $wsPort = Get-ImpactSessionWorkstationPort -State $State
+        if ($wsPort -le 0) { return }
+        $State.Metadata['TunnelPcPort'] = $null
+        $tun = Start-ImpactSessionTunnel -State $State -WorkstationPort $wsPort -MaxSeconds 10
+        Write-Log "Periodic tunnel check: reconnect $(if ($tun.Ok) { 'worked' } else { 'did not work (' + $tun.Kind + ')' })." 'Info'
+        Update-InfoBox -Status $uiState.Status
+    })
+    $tunnelTimer.Start()
+    # The checks end with the window (FormClosed: the window has really closed).
+    $form.Add_FormClosed({ $tunnelTimer.Stop(); $tunnelTimer.Dispose() })
     $lblStatus.Text = ''
     if ($dockerUnreachable -and -not $isRunning) {
         $lblStatus.Text = 'Docker could not be reached. Click Back and continue again to check again.'
@@ -1568,6 +1625,17 @@ function Show-ContainerManager {
     # $btnStart.Add_Click) so that Invoke-ManagerButtonAction, further below, can run it
     # inside a safety net that turns an unexpected error into a friendly message (B4-R5).
     $startClickBody = {
+        # REMOTE through the tunnel (spec 7.2 step 5): the first free workstation port from
+        # PORT_MIN to PORT_MAX, chosen now and shown in the (read-only) port box.
+        if ((Get-ImpactAccessMode -State $State) -eq 'tunnel' -and -not $State.Metadata.ContainerRunning) {
+            $wsPort = Select-ImpactWorkstationPort -State $State
+            if (-not $wsPort) {
+                $contact = Get-ImpactAdminContactText -SiteSettings $State.Metadata['SiteSettings']
+                [System.Windows.Forms.MessageBox]::Show("All ports for containers on the workstation are in use right now. Please try again later, or tell $contact.", 'No free port', 'OK', 'Error') | Out-Null
+                return
+            }
+            $txtPort.Text = [string]$wsPort
+        }
         $useVolumes = $chkVolumes.Checked
         $rebuild    = $chkRebuild.Checked
         $highComp   = $chkHigh.Checked
@@ -1585,7 +1653,13 @@ function Show-ContainerManager {
         }
 
         # Validate port format and range
-        $portCheck = Test-PortValue -Port $portOverride
+        # LOCAL and REMOTE direct: the range of the Port box. Through the tunnel: the range of
+        # the workstation (PORT_MIN to PORT_MAX of the site settings).
+        $portCheck = if ((Get-ImpactAccessMode -State $State) -eq 'tunnel') {
+            Test-PortValue -Port $portOverride -RangeStart ([int]$State.Metadata['SiteSettings']['PORT_MIN']) -RangeEnd ([int]$State.Metadata['SiteSettings']['PORT_MAX'])
+        } else {
+            Test-PortValue -Port $portOverride
+        }
         if (-not $portCheck.Valid) {
             [System.Windows.Forms.MessageBox]::Show($portCheck.ErrorMessage, 'Invalid port', 'OK', 'Error') | Out-Null
             return
@@ -2426,6 +2500,16 @@ function Show-ContainerManager {
 
         $btnStart.Enabled = $false
         $btnStop.Enabled = $true
+        # REMOTE through the tunnel (spec 7.2 step 9): start the tunnel and wait until
+        # RStudio answers through it. A failure leaves the container running; the window
+        # then shows "RUNNING, not connected" and the Reconnect button.
+        if ((Get-ImpactAccessMode -State $State) -eq 'tunnel') {
+            $lblStatus.Text = 'Connecting to the workstation...'
+            $containerIdText = "$(& docker @(Get-DockerContextArgs -State $State) inspect --format '{{.Id}}' $State.ContainerName 2>$null)".Trim()
+            $tun = Start-ImpactSessionTunnel -State $State -WorkstationPort ([int]$State.Metadata.ActivePort) -ContainerId $containerIdText
+            if (-not $tun.Ok) { [System.Windows.Forms.MessageBox]::Show($tun.Message, 'Not connected', 'OK', 'Warning') | Out-Null }
+            elseif ($tun.PortChanged) { [System.Windows.Forms.MessageBox]::Show('The address of this model on this PC changed: its usual port was taken by another program. The new address is shown in the window.', 'New address', 'OK', 'Information') | Out-Null }
+        }
         $lblStatus.Text = ''
         Update-InfoBox -Status 'RUNNING'
         Write-Log "Container $($State.ContainerName) started." 'Info'
@@ -2580,6 +2664,8 @@ function Show-ContainerManager {
         }
 
         $State.Metadata.ContainerRunning = $false
+        # The tunnel of a REMOTE session ends after its container stopped (spec 7.2).
+        if ($State.ContainerLocation -ne 'LOCAL') { Stop-ImpactSessionTunnel -State $State }
         $State.Metadata.ActiveUseVolumes = $false
 
         # F32: the recovered details belonged to the container that is now gone.

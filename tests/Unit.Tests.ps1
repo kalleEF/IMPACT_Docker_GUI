@@ -4777,3 +4777,82 @@ Describe 'Short name and address of a session (spec 7.4)' -Tag Unit {
         $state.Metadata['ShortName'] | Should -BeExactly 'glp'
     }
 }
+
+Describe 'REMOTE sessions through the tunnel: ports, publishing and records (spec 7.2 to 7.4)' -Tag Unit {
+    BeforeEach {
+        $script:tunSettingsBefore = $env:IMPACT_SETTINGS_FILE
+        $script:tunTunnelsBefore = $env:IMPACT_TUNNELS_FILE
+        $dir = Join-Path $TestDrive ('sess-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $env:IMPACT_SETTINGS_FILE = Join-Path $dir 'settings.json'
+        $env:IMPACT_TUNNELS_FILE = Join-Path $dir 'tunnels.json'
+        $script:tunState = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.10'
+        $script:tunState.Metadata['SiteSettings'] = @{ ACCESS_MODE = 'tunnel'; PORT_MIN = '8787'; PORT_MAX = '8790'; ADMIN_CONTACT = 'Alice Example'; DEPUTY_CONTACT = '' }
+    }
+
+    AfterEach {
+        $env:IMPACT_SETTINGS_FILE = $script:tunSettingsBefore
+        $env:IMPACT_TUNNELS_FILE = $script:tunTunnelsBefore
+    }
+
+    It 'Reads the listening ports of the workstation from ss -Htln' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $lines = @('LISTEN 0      4096       127.0.0.1:8787       0.0.0.0:*', 'LISTEN 0      128          0.0.0.0:22         0.0.0.0:*', 'LISTEN 0      128             [::]:22            [::]:*')
+            ConvertFrom-ImpactListeningPorts -Lines $lines | Should -Be @(22, 8787)
+        }
+    }
+
+    It 'Chooses the first free workstation port of the range, and none when all are busy' {
+        Select-ImpactWorkstationPort -State $script:tunState -UsedPorts @(8787, 8788) | Should -Be 8789
+        Select-ImpactWorkstationPort -State $script:tunState -UsedPorts @(8787, 8788, 8789, 8790) | Should -BeNullOrEmpty
+    }
+
+    It 'Publishes on 127.0.0.1 only and labels impact.access=tunnel in tunnel mode' {
+        Get-ImpactAccessMode -State $script:tunState | Should -BeExactly 'tunnel'
+        $a = Build-DockerRunCommand -State $script:tunState -Port '8789' -ContainerUid '1003' -ContainerGid '1004' -ImageName 'img' `
+            -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/model-storage/R/outputs' -SynthpopDir '/srv/model-storage/R/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/id_ed25519_alice'
+        $a | Should -Contain '127.0.0.1:8789:8787'
+        $a | Should -Contain 'impact.access=tunnel'
+        $script:tunState.Metadata['SiteSettings']['ACCESS_MODE'] = 'direct'
+        $b = Build-DockerRunCommand -State $script:tunState -Port '8789' -ContainerUid '1003' -ContainerGid '1004' -ImageName 'img' `
+            -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/model-storage/R/outputs' -SynthpopDir '/srv/model-storage/R/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/id_ed25519_alice'
+        $b | Should -Contain '8789:8787'
+        $b | Should -Contain 'impact.access=direct'
+    }
+
+    It 'Remembers the PC port per workstation and model' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Get-ImpactRememberedPcPort -Address '192.0.2.10' -Model 'Base' | Should -Be 0
+            Save-ImpactRememberedPcPort -Address '192.0.2.10' -Model 'Base' -Port 18788 | Should -BeTrue
+            Save-ImpactRememberedPcPort -Address '192.0.2.10' -Model 'GLP1' -Port 18789 | Should -BeTrue
+            Save-ImpactRememberedPcPort -Address '192.0.2.10' -Model 'Base' -Port 18790 | Should -BeTrue
+            Get-ImpactRememberedPcPort -Address '192.0.2.10' -Model 'Base' | Should -Be 18790
+            Get-ImpactRememberedPcPort -Address '192.0.2.10' -Model 'GLP1' | Should -Be 18789
+        }
+    }
+
+    It 'Finds the tunnel record of a container of this PC' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $m = [Environment]::MachineName
+            Update-ImpactTunnelRecords -Add @{ ComputerName = $m; PcPort = 18787; Address = '192.0.2.10'; Account = 'alice'; ContainerName = 'Base_alice' } | Out-Null
+            (Find-ImpactTunnelRecord -Address '192.0.2.10' -Account 'alice' -ContainerName 'Base_alice')['PcPort'] | Should -Be 18787
+            Find-ImpactTunnelRecord -Address '192.0.2.10' -Account 'bob' -ContainerName 'Base_alice' | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'Reads the workstation port from the forms Docker reports' {
+        $script:tunState.Metadata.ActivePort = $null
+        $script:tunState.Metadata.Recovered = @{ Port = '127.0.0.1:8801' }
+        Get-ImpactSessionWorkstationPort -State $script:tunState | Should -Be 8801
+        $script:tunState.Metadata.ActivePort = '8802'
+        Get-ImpactSessionWorkstationPort -State $script:tunState | Should -Be 8802
+    }
+
+    It 'Names the contact in the messages for a tunnel that failed' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            Get-ImpactTunnelFailureMessage -Kind 'ForwardRefused' -Address '192.0.2.10' -Contact 'Alice Example' | Should -Match 'Alice Example'
+            Get-ImpactTunnelFailureMessage -Kind 'NotConnected' -Address '192.0.2.10' -Contact 'x' | Should -Match 'VPN'
+            Get-ImpactTunnelFailureMessage -Kind 'HostKeyChanged' -Address '192.0.2.10' -Contact 'x' | Should -Match 'ssh-keygen -R 192\.0\.2\.10'
+        }
+    }
+}

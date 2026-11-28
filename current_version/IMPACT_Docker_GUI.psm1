@@ -4701,6 +4701,245 @@ function Get-ImpactSessionAddress {
     return "http://$ShortName.remote.impact.localhost:$($State.Metadata['TunnelPcPort'])"
 }
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  REMOTE sessions through the tunnel (spec 7.2, 7.3, 7.4)
+# ══════════════════════════════════════════════════════════════════════════════
+
+function Get-ImpactAccessMode {
+    <#
+    .SYNOPSIS
+        'tunnel' or 'direct' for REMOTE (ACCESS_MODE of the site settings; 'direct' when
+        the settings are not known), $null for LOCAL.
+    #>
+    param([pscustomobject]$State)
+    if ($State.ContainerLocation -eq 'LOCAL') { return $null }
+    $settings = $State.Metadata['SiteSettings']
+    if ($settings -and [string]::Equals([string]$settings['ACCESS_MODE'], 'tunnel', [System.StringComparison]::Ordinal)) { return 'tunnel' }
+    return 'direct'
+}
+
+function ConvertFrom-ImpactListeningPorts {
+    <#
+    .SYNOPSIS
+        The TCP ports in the output of 'ss -Htln' (one listening socket per line; the
+        fourth field is the local address and port, for example 127.0.0.1:8787 or [::]:22).
+    #>
+    param([AllowEmptyCollection()][string[]]$Lines = @())
+    $ports = @()
+    foreach ($line in @($Lines)) {
+        $fields = @(("$line".Trim()) -split '\s+')
+        if ($fields.Count -ge 4 -and $fields[3] -match ':(\d{1,5})$') { $ports += [int]$Matches[1] }
+    }
+    return @($ports | Sort-Object -Unique)
+}
+
+function Select-ImpactWorkstationPort {
+    <#
+    .SYNOPSIS
+        The first free workstation port from PORT_MIN to PORT_MAX (spec 7.2 step 5). A port
+        is busy when any program or container on the workstation listens on it ('ss -Htln'
+        over SSH, which also covers the preparation containers), or when a container
+        publishes it. $null when none is free.
+    .PARAMETER UsedPorts
+        For the tests: the busy ports; without it the workstation is asked.
+    #>
+    param([pscustomobject]$State, [int[]]$UsedPorts)
+    $settings = $State.Metadata['SiteSettings']
+    $min = if ($settings -and $settings['PORT_MIN']) { [int]$settings['PORT_MIN'] } else { 8787 }
+    $max = if ($settings -and $settings['PORT_MAX']) { [int]$settings['PORT_MAX'] } else { 8830 }
+    if (-not $PSBoundParameters.ContainsKey('UsedPorts')) {
+        $remoteHost = Get-RemoteHostString -State $State
+        $lines = @(& ssh -n -i $State.Paths.SshPrivate -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 $remoteHost 'ss -Htln' 2>$null)
+        $UsedPorts = @(ConvertFrom-ImpactListeningPorts -Lines $lines)
+        try { $UsedPorts += @(Get-UsedPorts -ContextArgs (Get-DockerContextArgs -State $State) | ForEach-Object { [int]$_ }) } catch { }
+    }
+    for ($p = $min; $p -le $max; $p++) { if (@($UsedPorts) -notcontains $p) { return $p } }
+    return $null
+}
+
+function Get-ImpactRememberedPcPort {
+    <#
+    .SYNOPSIS
+        The PC port remembered for a model on a workstation (settings file), or 0.
+    #>
+    param([string]$Address, [string]$Model)
+    $entry = (Get-ImpactSettings)['Workstations'][$Address]
+    if (-not $entry) { return 0 }
+    foreach ($item in @($entry['Ports'])) {
+        if ($item -is [System.Collections.IDictionary] -and [string]::Equals([string]$item['Model'], $Model, [System.StringComparison]::Ordinal)) { return [int]$item['Port'] }
+    }
+    return 0
+}
+
+function Save-ImpactRememberedPcPort {
+    <#
+    .SYNOPSIS
+        Remembers the PC port of a model on a workstation in the settings file, so the
+        model keeps its address on this PC (spec 7.4). Returns $true when it was written.
+    #>
+    param([string]$Address, [string]$Model, [int]$Port)
+    $settingsFile = Get-ImpactSettingsPath
+    $where = $Address; $what = $Model; $number = $Port
+    try {
+        return [bool](Invoke-WithImpactFileLock -Path $settingsFile -Action {
+            $current = Get-ImpactSettings
+            if ($current['NewerFormat']) { return $false }
+            $data = @{ LastUserName = $current['LastUserName']; Workstations = $current['Workstations'] }
+            $entry = $data['Workstations'][$where]
+            if (-not $entry) { $entry = @{ Account = $null; LastUsedUtc = $null; Ports = @() } }
+            $ports = @(@($entry['Ports']) | Where-Object { $_ -is [System.Collections.IDictionary] -and -not [string]::Equals([string]$_['Model'], $what, [System.StringComparison]::Ordinal) })
+            $ports += , @{ Model = $what; Port = $number }
+            $entry['Ports'] = @($ports)
+            $data['Workstations'][$where] = $entry
+            Write-ImpactJsonFile -Path $settingsFile -Data $data
+            return $true
+        })
+    } catch {
+        Write-Log "The PC port could not be remembered: $($_.Exception.Message)" 'Warn'
+        return $false
+    }
+}
+
+function Find-ImpactTunnelRecord {
+    <#
+    .SYNOPSIS
+        The tunnel record of this PC for a container (same workstation address, account
+        and container name), or $null.
+    #>
+    param([string]$Address, [string]$Account, [string]$ContainerName)
+    $machine = [Environment]::MachineName
+    foreach ($r in @(Get-ImpactTunnelRecords)) {
+        if ([string]::Equals([string]$r['ComputerName'], $machine, [System.StringComparison]::OrdinalIgnoreCase) -and
+            [string]::Equals([string]$r['Address'], $Address, [System.StringComparison]::Ordinal) -and
+            [string]::Equals([string]$r['Account'], $Account, [System.StringComparison]::Ordinal) -and
+            [string]::Equals([string]$r['ContainerName'], $ContainerName, [System.StringComparison]::Ordinal)) { return $r }
+    }
+    return $null
+}
+
+function Get-ImpactTunnelFailureMessage {
+    <#
+    .SYNOPSIS
+        The message for a tunnel that did not become ready (the table of spec 7.3).
+    #>
+    param([string]$Kind, [string]$Address, [string]$Contact)
+    switch ($Kind) {
+        'KeyNotEnrolled'  { return "The workstation ($Address) did not accept the key of this PC for the tunnel. Your account is not enrolled for this key; send your public key to $Contact." }
+        'HostKeyChanged'  { return "The workstation at $Address identified itself with a different SSH host key than the one this PC remembers, so IMPACT does not connect. Ask $Contact whether the workstation was reinstalled. If it was, run this in PowerShell and start IMPACT again:`n  ssh-keygen -R $Address" }
+        'NotConnected'    { return "This PC is not connected to the workstation ($Address). Please check the institute network or the VPN, then press Reconnect." }
+        'PcPortBusy'      { return 'The port on this PC was taken by another program. Press Reconnect: IMPACT then takes the next free port, and the address changes.' }
+        'ForwardRefused'  { return "The workstation refused the connection to your container (its SSH rules). Please tell $Contact." }
+        'NotReady'        { return 'RStudio did not answer in time through the connection. The container keeps running; press Reconnect to try again.' }
+        default           { return "The connection to the workstation ($Address) could not be set up. Press Reconnect to try again; if it keeps failing, tell $Contact." }
+    }
+}
+
+function Get-ImpactSessionWorkstationPort {
+    <#
+    .SYNOPSIS
+        The workstation port of the running container (the port this session started it
+        on, or the one read from Docker), as a number; 0 when it is not known. A text such
+        as '127.0.0.1:8801' or '8801 8802' gives 8801.
+    #>
+    param([pscustomobject]$State)
+    foreach ($text in @($State.Metadata.ActivePort, $State.Metadata.Recovered.Port)) {
+        $first = @(("$text".Trim()) -split '\s+')[0]
+        if ($first -match '(?:^|:)(\d{1,5})$') { return [int]$Matches[1] }
+    }
+    return 0
+}
+
+function Start-ImpactSessionTunnel {
+    <#
+    .SYNOPSIS
+        Starts (or, with a record, restarts) the tunnel of the REMOTE session and waits
+        until RStudio answers through it (spec 7.2 step 9). Returns a hashtable: Ok,
+        PcPort, Record, Kind and Message (for a failure), PortChanged.
+    .DESCRIPTION
+        The PC port: the one remembered for this workstation and model, when free; else
+        the next free one (the person is told that the address changed). The port is
+        remembered again after a successful start.
+    #>
+    param([pscustomobject]$State, [int]$WorkstationPort, [string]$ContainerId, [int]$MaxSeconds = 90,
+        # The SSH port of the workstation; 22 there. The tunnel tests use another one.
+        [int]$SshPort = 22)
+    $contact = Get-ImpactAdminContactText -SiteSettings $State.Metadata['SiteSettings']
+    $model = [string]$State.SelectedRepo
+    $existing = $State.Metadata['TunnelRecord']
+    if (-not $existing) { $existing = Find-ImpactTunnelRecord -Address $State.RemoteHostIp -Account $State.RemoteUser -ContainerName $State.ContainerName }
+    $choice = $null
+    $result = $null
+    try {
+        if ($existing -and [int]$existing['WorkstationPort'] -eq $WorkstationPort) {
+            $result = Restart-ImpactTunnel -Record $existing -KeyFile $State.Paths.SshPrivate -SshPort $SshPort
+        }
+        if (-not $result) {
+            if ($existing) { [void](Stop-ImpactTunnel -Record $existing) }
+            $choice = Select-ImpactPcPort -PreferredPort (Get-ImpactRememberedPcPort -Address $State.RemoteHostIp -Model $model)
+            $result = Start-ImpactTunnel -KeyFile $State.Paths.SshPrivate -PcPort $choice.Port -WorkstationPort $WorkstationPort `
+                -Account $State.RemoteUser -Address $State.RemoteHostIp -ContainerId $ContainerId -ContainerName $State.ContainerName -SshPort $SshPort
+        }
+    } catch {
+        Write-Log "The tunnel could not be started: $($_.Exception.Message)" 'Error'
+        return @{ Ok = $false; Kind = 'Unknown'; Message = (Get-ImpactTunnelFailureMessage -Kind 'Unknown' -Address $State.RemoteHostIp -Contact $contact) }
+    }
+    $pcPort = [int]$result.Record['PcPort']
+    $readiness = Wait-ImpactTunnelReady -PcPort $pcPort -ProcessId $result.Process.Id -MaxSeconds $MaxSeconds
+    if ($readiness -eq 'Ready') {
+        # Windows can tell who listens on the port: it must be the tunnel's ssh.exe.
+        $owners = Get-ImpactPortListenerProcessIds -Port $pcPort
+        if ($null -ne $owners -and @($owners).Count -gt 0 -and @($owners) -notcontains $result.Process.Id) {
+            Write-Log "Another program listens on PC port $pcPort (process $(@($owners) -join ', ')); the tunnel is ended." 'Error'
+            [void](Stop-ImpactTunnel -Record $result.Record)
+            return @{ Ok = $false; Kind = 'PcPortBusy'; Message = (Get-ImpactTunnelFailureMessage -Kind 'PcPortBusy' -Address $State.RemoteHostIp -Contact $contact) }
+        }
+        $State.Metadata['TunnelRecord'] = $result.Record
+        $State.Metadata['TunnelPcPort'] = $pcPort
+        [void](Save-ImpactRememberedPcPort -Address $State.RemoteHostIp -Model $model -Port $pcPort)
+        return @{ Ok = $true; PcPort = $pcPort; Record = $result.Record; PortChanged = [bool]($choice -and $choice.Changed) }
+    }
+    $kind = 'NotReady'
+    if ($readiness -eq 'ProcessEnded') {
+        $log = ''
+        try { $log = Get-Content -Raw -LiteralPath $result.Record['LogFile'] -ErrorAction Stop } catch { $log = '' }
+        $kind = Get-ImpactTunnelFailureKind -LogText $log
+        Write-Log "The tunnel ended ($kind): $log" 'Error'
+    } else {
+        Write-Log "RStudio did not answer through the tunnel within $MaxSeconds seconds." 'Error'
+    }
+    [void](Stop-ImpactTunnel -Record $result.Record)
+    $State.Metadata['TunnelRecord'] = $null
+    $State.Metadata['TunnelPcPort'] = $null
+    return @{ Ok = $false; Kind = $kind; Message = (Get-ImpactTunnelFailureMessage -Kind $kind -Address $State.RemoteHostIp -Contact $contact) }
+}
+
+function Test-ImpactSessionTunnel {
+    <#
+    .SYNOPSIS
+        $true when the tunnel of the session is good (spec 7.3): the recorded process is
+        our tunnel and RStudio answers through it.
+    #>
+    param([pscustomobject]$State)
+    $record = $State.Metadata['TunnelRecord']
+    if (-not $record) { return $false }
+    $identity = Get-ImpactProcessIdentity -ProcessId ([int]$record['ProcessId'])
+    if (-not (Test-ImpactTunnelIsOurs -Record $record -Identity $identity)) { return $false }
+    return (Test-ImpactRStudioAnswer -Port ([int]$record['PcPort']))
+}
+
+function Stop-ImpactSessionTunnel {
+    <#
+    .SYNOPSIS
+        Ends the tunnel of the session after Stop (spec 7.2) and forgets it.
+    #>
+    param([pscustomobject]$State)
+    $record = $State.Metadata['TunnelRecord']
+    if (-not $record) { $record = Find-ImpactTunnelRecord -Address $State.RemoteHostIp -Account $State.RemoteUser -ContainerName $State.ContainerName }
+    if ($record) { [void](Stop-ImpactTunnel -Record $record) }
+    $State.Metadata['TunnelRecord'] = $null
+    $State.Metadata['TunnelPcPort'] = $null
+}
+
 function Get-ImpactWorkstationPrefill {
     <#
     .SYNOPSIS
@@ -5181,7 +5420,11 @@ function Build-DockerRunCommand {
     # key). The GUI shows http://localhost:<port>, which keeps working. On the
     # workstation the colleague's PC must reach the port, so REMOTE is published on all
     # interfaces.
-    $publishSpec = if ($State.ContainerLocation -eq 'LOCAL') { "127.0.0.1:${Port}:8787" } else { "${Port}:8787" }
+    # LOCAL and REMOTE in tunnel mode: published on 127.0.0.1 only (F13, spec 7.2 step 6),
+    # so only this PC (LOCAL) or the tunnel on the workstation (REMOTE) reaches it.
+    # REMOTE direct: on every interface, as in version 2.0 (the way back).
+    $accessMode = Get-ImpactAccessMode -State $State
+    $publishSpec = if ($State.ContainerLocation -eq 'LOCAL' -or $accessMode -eq 'tunnel') { "127.0.0.1:${Port}:8787" } else { "${Port}:8787" }
 
     # The user and group numbers of the container's user rstudio. LOCAL: USERID and
     # GROUPID, the variables of the Rocker image (as in version 2.0). REMOTE: IMPACT_UID
@@ -5239,14 +5482,14 @@ function Build-DockerRunCommand {
     # REMOTE: the labels of spec 6.5 that say whose container this is. The workstation
     # commands and the GUI find containers by them. impact.setup_version comes from the
     # image (docker_setup/Dockerfile.IMPACTncdGER). impact.access says how the port is
-    # published: 'direct' (on every network interface, as in version 2.0) until the
-    # tunnel package publishes on 127.0.0.1 only and sets 'tunnel'. LOCAL keeps its
+    # published: 'tunnel' (127.0.0.1 only, reached through the tunnel) or 'direct' (on
+    # every network interface, as in version 2.0). LOCAL keeps its
     # labels unchanged (LOCAL guarantee, spec 7.7).
     if ($State.ContainerLocation -ne 'LOCAL') {
         $dockerArgs += @('--label', "impact.account=$($State.RemoteUser)",
                          '--label', "impact.github_user=$($State.UserName)",
                          '--label', "impact.gui_version=$((Get-BuildInfo).Version)",
-                         '--label', 'impact.access=direct')
+                         '--label', "impact.access=$accessMode")
     }
 
     # Only the private key is mounted from the host. The github.com host key is
@@ -5741,6 +5984,13 @@ Export-ModuleMember -Function @(
     'Get-ImpactDefaultAccountName'
     'Set-ImpactDockerContext'
     'Get-ImpactSessionAddress'
+    'Get-ImpactAccessMode'
+    'Select-ImpactWorkstationPort'
+    'Start-ImpactSessionTunnel'
+    'Get-ImpactSessionWorkstationPort'
+    'Test-ImpactSessionTunnel'
+    'Stop-ImpactSessionTunnel'
+    'Find-ImpactTunnelRecord'
     'Get-ImpactRemoteSiteInfo'
     'Show-ImpactKeyNotEnrolledDialog'
     'Get-ImpactAdminContactText'

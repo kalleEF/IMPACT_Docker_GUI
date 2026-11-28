@@ -18,7 +18,8 @@
       IMPACT_TUNNEL_TEST_REQUIRE=1 (set in CI) that is an error instead.
 
     The tests start their own stand-in for RStudio on 127.0.0.1 (a free port) and use
-    their own tunnels.json in a temporary folder (IMPACT_TUNNELS_FILE), so they never
+    their own tunnels.json and settings.json in a temporary folder (IMPACT_TUNNELS_FILE,
+    IMPACT_SETTINGS_FILE), so they never
     touch the files of a real GUI.
 
     Windows CI: the job "tunnel-tests-windows" in .github/workflows/test.yml sets up
@@ -31,10 +32,12 @@
 BeforeAll {
     $script:savedImpactLogFile = $env:IMPACT_LOG_FILE
     $script:savedTunnelsFile = $env:IMPACT_TUNNELS_FILE
+    $script:savedSettingsFile = $env:IMPACT_SETTINGS_FILE
     $script:work = Join-Path ([System.IO.Path]::GetTempPath()) ("impact tunnel tests " + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $script:work -Force | Out-Null
     $env:IMPACT_LOG_FILE = Join-Path $script:work 'impact.log'
     $env:IMPACT_TUNNELS_FILE = Join-Path $script:work 'tunnels.json'
+    $env:IMPACT_SETTINGS_FILE = Join-Path $script:work 'settings.json'
 
     $modulePath = Join-Path $PSScriptRoot '..' 'current_version' 'IMPACT_Docker_GUI.psm1'
     Import-Module $modulePath -Force -DisableNameChecking
@@ -86,6 +89,7 @@ AfterAll {
     if ($script:standIn) { Stop-Process -Id $script:standIn.Id -Force -ErrorAction SilentlyContinue }
     $env:IMPACT_LOG_FILE = $script:savedImpactLogFile
     $env:IMPACT_TUNNELS_FILE = $script:savedTunnelsFile
+    $env:IMPACT_SETTINGS_FILE = $script:savedSettingsFile
     Remove-Item -LiteralPath $script:work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -151,6 +155,22 @@ Describe 'SSH tunnel with a real ssh program' -Tag Tunnel {
         } finally {
             Stop-Process -Id $other.Id -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    It 'Starts the tunnel of a REMOTE session, remembers its PC port and ends it after Stop' -Skip:$script:skip {
+        $state = New-SessionState
+        $state.UserName = 'alice'; $state.ContainerLocation = 'REMOTE@127.0.0.1'; $state.RemoteHostIp = '127.0.0.1'
+        $state.RemoteUser = $script:account; $state.SelectedRepo = 'StandIn'; $state.ContainerName = 'StandIn_alice'
+        $state.Paths.SshPrivate = $script:key
+        $state.Metadata['SiteSettings'] = @{ ACCESS_MODE = 'tunnel'; ADMIN_CONTACT = 'Alice Example'; DEPUTY_CONTACT = '' }
+        $r = Start-ImpactSessionTunnel -State $state -WorkstationPort $script:targetPort -SshPort $script:sshPort -MaxSeconds 30
+        $r.Ok | Should -BeTrue -Because $r.Message
+        Get-ImpactSessionAddress -State $state -Port ([string]$script:targetPort) -ShortName 'standin' | Should -BeExactly "http://standin.remote.impact.localhost:$($r.PcPort)"
+        Test-ImpactSessionTunnel -State $state | Should -BeTrue
+        InModuleScope 'IMPACT_Docker_GUI' { Get-ImpactRememberedPcPort -Address '127.0.0.1' -Model 'StandIn' } | Should -Be $r.PcPort
+        Stop-ImpactSessionTunnel -State $state
+        $state.Metadata['TunnelPcPort'] | Should -BeNullOrEmpty
+        @(InModuleScope 'IMPACT_Docker_GUI' { Get-ImpactTunnelRecords }).Count | Should -Be 0
     }
 
     It 'A key the server does not know ends the tunnel, and the log says so' -Skip:$script:skip {
