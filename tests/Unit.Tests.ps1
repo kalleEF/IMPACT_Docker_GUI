@@ -3515,13 +3515,13 @@ Describe 'LOCAL start arguments: stored reference' -Tag Unit {
         # network interfaces (no '127.0.0.1:'), paths are used unchanged, the numbers of
         # the person's account and of the shared group are passed as IMPACT_UID and
         # IMPACT_GID (docker_setup version 2; LOCAL keeps USERID and GROUPID), and
-        # '--cpus 32 -m 384g' is added for "High compute".
+        # '--cpus 32 -m 384g' is added for "High compute", and there is no PASSWORD
+        # (spec 7.8: the GUI sets the password after the start-up).
         $state = New-ReferenceState -Location 'REMOTE@192.0.2.10'
         $state.RemoteUser = 'alice'
         $expected = @(
             'run', '-d', '--rm',
             '--name', 'IMPACTncd_Germany_alice',
-            '-e', 'PASSWORD=Secret-pw1',
             '-e', 'DISABLE_AUTH=false',
             '-e', 'IMPACT_UID=1003',
             '-e', 'IMPACT_GID=1004',
@@ -4907,5 +4907,239 @@ Describe 'Storage path routine of REMOTE (spec 6.4)' -Tag Unit {
         $local = New-TestSessionState -Location 'LOCAL'
         $b = Build-DockerRunCommand -State $local -Port '8787' -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k' -StorageFolders @('/srv/x')
         ($b -join ' ') | Should -Not -Match 'source=/srv/x'
+    }
+}
+
+Describe 'RStudio password (spec 7.8)' -Tag Unit {
+    BeforeAll {
+        # The remembered password goes to a file of its own in a temporary folder, so no
+        # test touches the real ~/.impact_gui.
+        $script:savedPasswordFile = $env:IMPACT_PASSWORD_FILE
+        $script:pwWork = Join-Path ([System.IO.Path]::GetTempPath()) "impact_pw_tests_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+        New-Item -ItemType Directory -Path $script:pwWork -Force | Out-Null
+        $env:IMPACT_PASSWORD_FILE = Join-Path $script:pwWork 'rstudio-password.json'
+        # The path of this PowerShell, to run small programs that read standard input.
+        $script:pwshPath = (Get-Process -Id $PID).Path
+    }
+    AfterAll {
+        $env:IMPACT_PASSWORD_FILE = $script:savedPasswordFile
+        InModuleScope 'IMPACT_Docker_GUI' { $script:ImpactPasswordProtector = $null }
+        Remove-Item -LiteralPath $script:pwWork -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Context 'Suggestion of four random words' {
+        It 'Has a word list of 620 different words of 3 to 7 lower-case letters' {
+            InModuleScope 'IMPACT_Docker_GUI' {
+                $words = @($script:ImpactPasswordWords)
+                $words.Count | Should -Be 620
+                @($words | Where-Object { $_ -cnotmatch '^[a-z]{3,7}$' }) | Should -BeNullOrEmpty
+                @($words | Select-Object -Unique).Count | Should -Be $words.Count
+            }
+        }
+        It 'Suggests four words of the list, joined by hyphens, that pass the password rules' {
+            $suggestion = New-ImpactPasswordSuggestion
+            $parts = $suggestion -split '-'
+            $parts.Count | Should -Be 4
+            InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ Parts = $parts; Suggestion = $suggestion } {
+                param($Parts, $Suggestion)
+                foreach ($part in $Parts) { $script:ImpactPasswordWords | Should -Contain $part }
+                Get-RStudioPasswordProblem -Password $Suggestion -UserName 'alice' | Should -BeNullOrEmpty
+            }
+        }
+        It 'Gives a different suggestion each time' {
+            (New-ImpactPasswordSuggestion) | Should -Not -Be (New-ImpactPasswordSuggestion)
+        }
+        It 'Draws again when the random number lies above the last whole multiple of the list length' {
+            InModuleScope 'IMPACT_Docker_GUI' {
+                # A stand-in generator: first FF FF FF FF (2^32-1, above the last multiple
+                # of 3, so it must be drawn again), then 5 (5 modulo 3 = 2).
+                $queue = [System.Collections.Generic.Queue[byte[]]]::new()
+                $queue.Enqueue([byte[]](0xFF, 0xFF, 0xFF, 0xFF))
+                $queue.Enqueue([byte[]](0x05, 0x00, 0x00, 0x00))
+                $generator = [pscustomobject]@{ Queue = $queue }
+                $generator | Add-Member -MemberType ScriptMethod -Name GetBytes -Value {
+                    param([byte[]]$Buffer)
+                    $next = $this.Queue.Dequeue()
+                    [Array]::Copy($next, $Buffer, 4)
+                }
+                Get-ImpactRandomIndex -Generator $generator -Count 3 | Should -Be 2
+                $queue.Count | Should -Be 0
+            }
+        }
+    }
+
+    Context 'Password rules and the line for chpasswd' {
+        It 'Refuses line breaks, tabs and other control characters' {
+            InModuleScope 'IMPACT_Docker_GUI' {
+                Get-RStudioPasswordProblem -Password "maple-river`ncandle" -UserName 'alice' | Should -Match 'control characters'
+                Get-RStudioPasswordProblem -Password "maple-river`tcandle" -UserName 'alice' | Should -Match 'control characters'
+            }
+        }
+        It 'Builds the line rstudio:password with a single LF, in UTF-8' {
+            $bytes = ConvertTo-ImpactChpasswdInput -Password 'Grüne-Wiese-42'
+            [System.Text.Encoding]::UTF8.GetString($bytes) | Should -BeExactly "rstudio:Grüne-Wiese-42`n"
+            $bytes[-1] | Should -Be 10
+            $bytes | Should -Not -Contain 13
+            # The u with two dots as the two bytes of UTF-8.
+            ([BitConverter]::ToString($bytes)) | Should -Match 'C3-BC'
+        }
+        It 'Throws for a password with a line break' {
+            { ConvertTo-ImpactChpasswdInput -Password "a`nb" } | Should -Throw
+        }
+    }
+
+    Context 'Remembering on this PC' {
+        BeforeEach {
+            # A reversible stand-in for the Windows data protection, so the logic runs on
+            # every system. It marks its output, so the test sees that the file holds the
+            # protected form only.
+            InModuleScope 'IMPACT_Docker_GUI' {
+                $script:ImpactPasswordProtector = @{
+                    Protect   = { param($Text) 'P1:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Text)) }
+                    Unprotect = { param($Protected)
+                        if (-not $Protected.StartsWith('P1:', [System.StringComparison]::Ordinal)) { throw 'not protected by this user' }
+                        [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Protected.Substring(3))) }
+                }
+            }
+            Remove-Item -LiteralPath $env:IMPACT_PASSWORD_FILE -Force -ErrorAction SilentlyContinue
+        }
+        It 'Stores the password protected and gives it back to the same user only' {
+            Save-ImpactRememberedPassword -UserName 'Alice' -Password 'maple-river-candle-orbit' | Should -BeTrue
+            $text = Get-Content -LiteralPath $env:IMPACT_PASSWORD_FILE -Raw
+            $text | Should -Not -Match 'maple-river'
+            $text | Should -Match '"FormatVersion"'
+            Get-ImpactRememberedPassword -UserName 'alice' | Should -BeExactly 'maple-river-candle-orbit'
+            Get-ImpactRememberedPassword -UserName 'bob' | Should -BeNullOrEmpty
+        }
+        It 'Forgets the password' {
+            Save-ImpactRememberedPassword -UserName 'alice' -Password 'maple-river-candle-orbit' | Should -BeTrue
+            Remove-ImpactRememberedPassword
+            Test-Path -LiteralPath $env:IMPACT_PASSWORD_FILE | Should -BeFalse
+            Get-ImpactRememberedPassword -UserName 'alice' | Should -BeNullOrEmpty
+        }
+        It 'Gives nothing back when the text cannot be decrypted (another PC or Windows user)' {
+            Save-ImpactRememberedPassword -UserName 'alice' -Password 'maple-river-candle-orbit' | Should -BeTrue
+            $data = Get-Content -LiteralPath $env:IMPACT_PASSWORD_FILE -Raw | ConvertFrom-Json -AsHashtable
+            $data['Protected'] = 'X9:copied-from-elsewhere'
+            $data | ConvertTo-Json | Set-Content -LiteralPath $env:IMPACT_PASSWORD_FILE
+            Get-ImpactRememberedPassword -UserName 'alice' | Should -BeNullOrEmpty
+        }
+        It 'Keeps the password out of settings.json' {
+            InModuleScope 'IMPACT_Docker_GUI' { Get-ImpactRememberedPasswordPath | Should -Not -Be (Get-ImpactSettingsPath) }
+        }
+        It 'Uses the real Windows data protection on Windows' -Skip:(-not $IsWindows) {
+            InModuleScope 'IMPACT_Docker_GUI' { $script:ImpactPasswordProtector = $null }
+            Test-ImpactPasswordRememberingAvailable | Should -BeTrue
+            Save-ImpactRememberedPassword -UserName 'alice' -Password 'Grüne-Wiese-42' | Should -BeTrue
+            (Get-Content -LiteralPath $env:IMPACT_PASSWORD_FILE -Raw) | Should -Not -Match 'Wiese'
+            Get-ImpactRememberedPassword -UserName 'alice' | Should -BeExactly 'Grüne-Wiese-42'
+        }
+        It 'Is not offered on other systems than Windows' -Skip:$IsWindows {
+            InModuleScope 'IMPACT_Docker_GUI' { $script:ImpactPasswordProtector = $null }
+            Test-ImpactPasswordRememberingAvailable | Should -BeFalse
+            Save-ImpactRememberedPassword -UserName 'alice' -Password 'maple-river-candle-orbit' | Should -BeFalse
+        }
+    }
+
+    Context 'Standard input of a program' {
+        It 'Hands the bytes to the program unchanged' {
+            $script = '$m = [IO.MemoryStream]::new(); [Console]::OpenStandardInput().CopyTo($m); [Console]::Out.Write([BitConverter]::ToString($m.ToArray()))'
+            $bytes = ConvertTo-ImpactChpasswdInput -Password 'Grüne-Wiese-42'
+            $result = Invoke-ImpactNativeWithInput -FilePath $script:pwshPath -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $script) -InputBytes $bytes
+            $result.ExitCode | Should -Be 0
+            $result.Output | Should -BeExactly ([BitConverter]::ToString($bytes))
+        }
+        It 'Returns the exit code of the program' {
+            $result = Invoke-ImpactNativeWithInput -FilePath $script:pwshPath -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 3') -InputBytes ([byte[]](65, 10))
+            $result.ExitCode | Should -Be 3
+        }
+        It 'Ends a program that does not end in time' {
+            $result = Invoke-ImpactNativeWithInput -FilePath $script:pwshPath -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 30') -TimeoutSeconds 2
+            $result.ExitCode | Should -Be -1
+        }
+    }
+
+    Context 'Setting the password inside the container' {
+        It 'Runs chpasswd as root through the Docker context and sends the line on standard input' {
+            Mock Invoke-ImpactNativeWithInput { @{ ExitCode = 0; Output = '' } } -ModuleName 'IMPACT_Docker_GUI'
+            $state = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.24'
+            $state.ContainerName = 'impact-alice'
+            $state.Metadata['RemoteDockerContext'] = 'impact-ws'
+            $result = Set-ImpactContainerPassword -State $state -Password 'maple-river-candle-orbit'
+            $result.Ok | Should -BeTrue
+            Should -Invoke Invoke-ImpactNativeWithInput -ModuleName 'IMPACT_Docker_GUI' -Times 1 -Exactly -ParameterFilter {
+                ($ArgumentList -join ' ') -eq '--context impact-ws exec -i --user root impact-alice chpasswd' -and
+                [System.Text.Encoding]::UTF8.GetString($InputBytes) -eq "rstudio:maple-river-candle-orbit`n" -and
+                ($ArgumentList -join ' ') -notmatch 'maple'
+            }
+        }
+        It 'Reports a failure without the password' {
+            Mock Invoke-ImpactNativeWithInput { @{ ExitCode = 1; Output = 'chpasswd: line 1: maple-river-candle-orbit rejected' } } -ModuleName 'IMPACT_Docker_GUI'
+            $state = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.24'
+            $state.ContainerName = 'impact-alice'
+            $result = Set-ImpactContainerPassword -State $state -Password 'maple-river-candle-orbit'
+            $result.Ok | Should -BeFalse
+            $result.Message | Should -Not -Match 'maple'
+            $result.Message | Should -Match '\*\*\*'
+        }
+        It 'Leaves the password out of the REMOTE run command and keeps it in LOCAL' {
+            $remote = New-TestSessionState -UserName 'alice' -Password 'secret-words-here' -Location 'REMOTE@192.0.2.24'
+            $remoteArgs = Build-DockerRunCommand -State $remote -ImageName 'img' -ProjectRoot '/home/alice/Repositories/R' -OutputDir '/srv/m/outputs' -SynthpopDir '/srv/m/inputs/synthpop' -SshKeyPath '/home/alice/.ssh/k'
+            ($remoteArgs -join ' ') | Should -Not -Match 'PASSWORD='
+            ($remoteArgs -join ' ') | Should -Not -Match 'secret-words-here'
+            $local = New-TestSessionState -UserName 'alice' -Password 'secret-words-here' -Location 'LOCAL'
+            $localArgs = Build-DockerRunCommand -State $local -ImageName 'img' -ProjectRoot 'C:\r' -OutputDir 'C:/r/outputs' -SynthpopDir 'C:/r/inputs/synthpop' -SshKeyPath 'C:\k'
+            $localArgs | Should -Contain 'PASSWORD=secret-words-here'
+        }
+    }
+
+    Context 'Waiting for the ready marker' {
+        BeforeEach {
+            $global:ImpactTestProbeAnswers = [System.Collections.Generic.Queue[string]]::new()
+        }
+        AfterEach {
+            Remove-Variable -Name ImpactTestProbeAnswers -Scope Global -ErrorAction SilentlyContinue
+        }
+        It 'Asks again until the marker exists' {
+            'IMPACT_WAIT', 'IMPACT_WAIT', 'IMPACT_READY' | ForEach-Object { $global:ImpactTestProbeAnswers.Enqueue($_) }
+            Mock docker { $global:LASTEXITCODE = 0; $global:ImpactTestProbeAnswers.Dequeue() } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'exec' }
+            $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+            $result = Wait-ImpactContainerReady -State $state -PollSeconds 0
+            $result.Ok | Should -BeTrue
+            $result.Kind | Should -Be 'Ready'
+            Should -Invoke docker -ModuleName 'IMPACT_Docker_GUI' -Times 3 -Exactly -ParameterFilter { $args -contains 'exec' }
+        }
+        It 'Stops at once for an image of an older docker_setup and hides the start-up password in the log lines' {
+            Mock docker { $global:LASTEXITCODE = 0; 'IMPACT_OLD' } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'exec' }
+            Mock docker { $global:LASTEXITCODE = 0; 'starting'; 'The password is set to abcdefgh12345678'; 'done' } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'logs' }
+            $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+            $result = Wait-ImpactContainerReady -State $state -PollSeconds 0
+            $result.Ok | Should -BeFalse
+            $result.Kind | Should -Be 'OldImage'
+            $result.LogTail | Should -Not -Match 'abcdefgh'
+            $result.LogTail | Should -Match 'starting'
+            Get-ImpactNotReadyMessage -Result $result | Should -Match 'Update docker_setup'
+        }
+        It 'Reports a container that stopped' {
+            Mock docker { $global:LASTEXITCODE = 1; 'Error response from daemon: container abc is not running' } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'exec' }
+            Mock docker { $global:LASTEXITCODE = 0; 'last line' } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'logs' }
+            $result = Wait-ImpactContainerReady -State (New-TestSessionState -Location 'REMOTE@192.0.2.24') -PollSeconds 0
+            $result.Kind | Should -Be 'Stopped'
+            Get-ImpactNotReadyMessage -Result $result | Should -Match 'stopped during its start-up'
+        }
+        It 'Ends after the time limit' {
+            Mock docker { $global:LASTEXITCODE = 0; 'IMPACT_WAIT' } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'exec' }
+            Mock docker { $global:LASTEXITCODE = 0; 'last line' } -ModuleName 'IMPACT_Docker_GUI' -ParameterFilter { $args -contains 'logs' }
+            $result = Wait-ImpactContainerReady -State (New-TestSessionState -Location 'REMOTE@192.0.2.24') -MaxSeconds 0 -PollSeconds 0
+            $result.Kind | Should -Be 'Timeout'
+            Get-ImpactNotReadyMessage -Result $result -MaxSeconds 60 | Should -Match 'within 60 seconds'
+        }
+    }
+
+    # The dialog function names Windows Forms types, which PowerShell cannot load on other
+    # systems even when the function returns before it uses them.
+    It 'Asks for no new password in NonInteractive mode' -Skip:(-not $IsWindows) {
+        Enable-NonInteractiveMode
+        try { Show-ImpactNewPasswordDialog -UserName 'alice' | Should -BeNullOrEmpty } finally { Disable-NonInteractiveMode }
     }
 }

@@ -714,7 +714,7 @@ function Ensure-RemoteDockerLogin {
 
 function Get-ContainerRuntimeInfo {
     param([pscustomobject]$State)
-    # Besides password and port, this now also recovers how the container was started
+    # Besides the port, this also recovers how the container was started
     # (volume mode, result folders, volume names), so a session resumed after
     # reopening the GUI can still copy results back at Stop (F01/F04).
     # UseVolumes stays $null when it could not be found out (for example because
@@ -740,9 +740,8 @@ function Get-ContainerRuntimeInfo {
         $envNames = @($envLines -split "`n" | Where-Object { $_ -match '=' } | ForEach-Object { ($_ -split '=', 2)[0] })
         Write-Log "Inspect env variable names: $($envNames -join ',')" 'Debug'
         Write-Log "Inspect port output: $portLine" 'Debug'
-        if ($envLines) {
-            foreach ($line in ($envLines -split "`n")) { if ($line -like 'PASSWORD=*') { $info.Password = $line.Substring(9) } }
-        }
+        # The password is no longer read back (spec 7.8: never displayed), so Password
+        # stays $null. In REMOTE the container holds no readable copy anyway.
         if ($portLine) {
             $info.Port = (($portLine -split "`n|`r") | Where-Object { $_ -match '\S' } | Select-Object -First 1).Trim()
         }
@@ -2141,6 +2140,11 @@ function Get-RStudioPasswordProblem {
     if ([string]::IsNullOrWhiteSpace($Password)) {
         return 'Please choose a password for RStudio.'
     }
+    # A line break or another control character would break the line that sets the
+    # password inside the container (ConvertTo-ImpactChpasswdInput).
+    if ($Password -match '[\x00-\x1f\x7f]') {
+        return 'The RStudio password must not contain line breaks, tabs or other control characters.'
+    }
     if ($Password.Length -lt $minLength) {
         return "The RStudio password must be at least $minLength characters long."
     }
@@ -2153,6 +2157,508 @@ function Get-RStudioPasswordProblem {
         return 'This password is too easy to guess. Please choose another one.'
     }
     return $null
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  RStudio password (spec 7.8): suggestion, remembering on this PC, setting it in a
+#  running container without a readable copy on the workstation
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Words for the password suggestion: short, common English words that are easy to type
+# and to remember. Four words drawn from these 620 give 620^4 (about 2^37) possible
+# passwords. The tests check that every word has 3 to 7 lower-case letters and that no
+# word appears twice.
+$script:ImpactPasswordWords = @(
+    'able', 'acid', 'acorn', 'actor', 'adapt', 'agent', 'alarm', 'album', 'alert', 'alley',
+    'almond', 'alpine', 'amber', 'ample', 'anchor', 'angle', 'ankle', 'apple', 'apron', 'arch',
+    'arena', 'armor', 'arrow', 'ash', 'aspen', 'atlas', 'attic', 'audio', 'autumn', 'avocado',
+    'award', 'axis', 'bacon', 'badge', 'badger', 'bagel', 'baker', 'bamboo', 'banana', 'banjo',
+    'barley', 'barn', 'basil', 'basin', 'basket', 'beach', 'beacon', 'bean', 'bear', 'beard',
+    'beaver', 'bed', 'bee', 'beetle', 'bell', 'belt', 'bench', 'berry', 'bike', 'birch',
+    'bird', 'biscuit', 'blade', 'blanket', 'blaze', 'blend', 'blimp', 'bloom', 'blossom',
+    'blue', 'board', 'boat', 'bolt', 'bone', 'bonus', 'book', 'boot', 'border', 'bottle',
+    'boulder', 'bowl', 'box', 'brain', 'branch', 'brass', 'bread', 'breeze', 'brick', 'bridge',
+    'bronze', 'brook', 'broom', 'brush', 'bubble', 'bucket', 'bud', 'buffalo', 'bugle',
+    'bundle', 'butter', 'button', 'cabin', 'cable', 'cactus', 'cake', 'camel', 'camera',
+    'camp', 'canal', 'candle', 'candy', 'canoe', 'canvas', 'canyon', 'cape', 'captain', 'card',
+    'cargo', 'carpet', 'carrot', 'cart', 'castle', 'cat', 'cedar', 'cellar', 'cello', 'chair',
+    'chalk', 'cherry', 'chess', 'chest', 'chick', 'chimney', 'chip', 'chorus', 'cider',
+    'cinema', 'circle', 'citrus', 'city', 'clam', 'clay', 'cliff', 'clock', 'cloud', 'clover',
+    'coach', 'coast', 'cobalt', 'cobweb', 'cocoa', 'coconut', 'coffee', 'coin', 'comet',
+    'comic', 'copper', 'coral', 'cotton', 'couch', 'cougar', 'crane', 'crater', 'crayon',
+    'cream', 'creek', 'cricket', 'crown', 'crystal', 'cube', 'cup', 'curtain', 'cushion',
+    'cycle', 'daisy', 'dance', 'delta', 'denim', 'desert', 'desk', 'dew', 'diamond', 'dingo',
+    'dinner', 'disk', 'dock', 'dolphin', 'domino', 'donkey', 'door', 'dove', 'dragon',
+    'drawer', 'dream', 'drum', 'duck', 'dune', 'dust', 'eagle', 'earth', 'easel', 'echo',
+    'eel', 'elbow', 'elder', 'elk', 'elm', 'ember', 'emerald', 'engine', 'envoy', 'equal',
+    'ermine', 'fabric', 'falcon', 'fancy', 'farm', 'feather', 'fern', 'ferry', 'fiddle',
+    'field', 'fig', 'finch', 'fire', 'fish', 'flag', 'flame', 'flash', 'flint', 'flock',
+    'flower', 'flute', 'foam', 'fog', 'forest', 'fork', 'fossil', 'fox', 'frame', 'frost',
+    'fruit', 'fudge', 'galaxy', 'garden', 'garlic', 'gate', 'gazelle', 'gecko', 'gem',
+    'ginger', 'giraffe', 'glacier', 'glass', 'globe', 'glove', 'goat', 'gold', 'golf',
+    'gondola', 'goose', 'gorilla', 'grain', 'grape', 'grass', 'gravel', 'green', 'grove',
+    'guitar', 'gull', 'hammer', 'harbor', 'harp', 'harvest', 'hat', 'hawk', 'hazel', 'heart',
+    'hedge', 'helmet', 'hen', 'herb', 'heron', 'hill', 'hippo', 'honey', 'hoof', 'hook',
+    'horizon', 'hornet', 'horse', 'hotel', 'house', 'ice', 'icicle', 'igloo', 'index', 'ink',
+    'iris', 'iron', 'island', 'ivory', 'ivy', 'jacket', 'jade', 'jaguar', 'jam', 'jar',
+    'jasmine', 'jazz', 'jelly', 'jersey', 'jet', 'jewel', 'jigsaw', 'jockey', 'juice',
+    'jungle', 'juniper', 'kayak', 'kernel', 'kettle', 'key', 'kingdom', 'kite', 'kitten',
+    'kiwi', 'knee', 'knot', 'koala', 'ladder', 'ladle', 'lagoon', 'lake', 'lamb', 'lamp',
+    'lantern', 'laptop', 'lark', 'laser', 'lava', 'lawn', 'leaf', 'lemon', 'lens', 'leopard',
+    'letter', 'lily', 'lime', 'linen', 'lion', 'lizard', 'llama', 'lobster', 'locket', 'lodge',
+    'lotus', 'lunar', 'lunch', 'lynx', 'magnet', 'mango', 'maple', 'marble', 'market', 'marsh',
+    'meadow', 'melon', 'mesa', 'meteor', 'mint', 'mirror', 'mitten', 'mole', 'monkey', 'moon',
+    'moose', 'mosaic', 'moss', 'motor', 'mouse', 'muffin', 'mule', 'museum', 'music', 'nail',
+    'napkin', 'nectar', 'needle', 'nest', 'net', 'nickel', 'noodle', 'north', 'nugget', 'nut',
+    'nutmeg', 'oak', 'oasis', 'oat', 'ocean', 'octave', 'olive', 'omelet', 'onion', 'opal',
+    'orange', 'orbit', 'orchard', 'orchid', 'otter', 'oven', 'owl', 'oyster', 'paddle',
+    'pagoda', 'paint', 'palm', 'panda', 'paper', 'parade', 'parcel', 'parrot', 'pasta',
+    'peach', 'peanut', 'pear', 'pebble', 'pecan', 'pelican', 'pencil', 'penguin', 'pepper',
+    'piano', 'pickle', 'pigeon', 'pillow', 'pilot', 'pine', 'pirate', 'pizza', 'planet',
+    'plum', 'pocket', 'poem', 'polar', 'pond', 'poppy', 'potato', 'prairie', 'prism',
+    'pudding', 'pulse', 'pump', 'pumpkin', 'puppy', 'puzzle', 'pyramid', 'quail', 'quartz',
+    'quiet', 'quill', 'quilt', 'quince', 'rabbit', 'raccoon', 'radar', 'radio', 'radish',
+    'raft', 'rain', 'rainbow', 'raisin', 'ranch', 'raptor', 'raven', 'reed', 'reef', 'ribbon',
+    'rice', 'ridge', 'river', 'road', 'robin', 'rocket', 'rose', 'ruby', 'rug', 'ruler',
+    'saddle', 'saffron', 'sail', 'salad', 'salmon', 'salt', 'sand', 'satin', 'saucer', 'scarf',
+    'school', 'scooter', 'seal', 'season', 'seed', 'sequoia', 'shadow', 'shelf', 'shell',
+    'ship', 'shore', 'silk', 'silver', 'skate', 'sketch', 'sky', 'sled', 'slope', 'snail',
+    'snow', 'socket', 'sofa', 'solar', 'sonnet', 'soup', 'spark', 'sparrow', 'spice', 'spider',
+    'spinach', 'spoon', 'spring', 'spruce', 'square', 'squid', 'stable', 'stamp', 'star',
+    'statue', 'steam', 'stone', 'storm', 'stove', 'straw', 'stream', 'street', 'sugar',
+    'summer', 'sun', 'swan', 'sweater', 'swing', 'table', 'tablet', 'taco', 'tango', 'tea',
+    'teapot', 'temple', 'tent', 'thistle', 'thunder', 'tiger', 'tile', 'timber', 'toast',
+    'tomato', 'topaz', 'torch', 'tower', 'tractor', 'trail', 'train', 'tree', 'trumpet',
+    'tugboat', 'tulip', 'tuna', 'tundra', 'tunnel', 'turkey', 'turtle', 'tuxedo', 'twig',
+    'unicorn', 'urban', 'valley', 'vanilla', 'vase', 'velvet', 'violet', 'violin', 'volcano',
+    'voyage', 'waffle', 'wagon', 'walnut', 'walrus', 'wand', 'water', 'wave', 'wheat', 'wheel',
+    'whistle', 'willow', 'window', 'winter', 'wizard', 'wolf', 'wombat', 'wood', 'wool',
+    'yacht', 'yak', 'yarn', 'yellow', 'yogurt', 'zebra', 'zenith', 'zinc', 'zipper'
+)
+
+function Get-ImpactRandomIndex {
+    <#
+    .SYNOPSIS
+        A random whole number from 0 to Count-1, drawn with a cryptographic generator.
+    .DESCRIPTION
+        Four random bytes give a number from 0 to 2^32-1. Taking it "modulo Count" alone
+        would make the first numbers slightly more frequent whenever 2^32 is not a
+        multiple of Count. Numbers at or above the largest multiple of Count are therefore
+        drawn again ("rejection sampling"), so every result is equally likely.
+    .PARAMETER Generator
+        A System.Security.Cryptography.RandomNumberGenerator.
+    .PARAMETER Count
+        How many results are possible (at least 1).
+    #>
+    param(
+        [Parameter(Mandatory)]$Generator,
+        [Parameter(Mandatory)][int]$Count
+    )
+    $bytes = New-Object byte[] 4
+    # The largest multiple of Count that is not above 2^32.
+    $limit = [uint64]([math]::Floor(4294967296 / $Count)) * [uint64]$Count
+    do {
+        $Generator.GetBytes($bytes)
+        $value = [uint64][BitConverter]::ToUInt32($bytes, 0)
+    } while ($value -ge $limit)
+    return [int]($value % [uint64]$Count)
+}
+
+function New-ImpactPasswordSuggestion {
+    <#
+    .SYNOPSIS
+        A memorable password of random words joined by hyphens, for example
+        'maple-river-candle-orbit' (spec 7.1: "a memorable form, for example four random
+        words").
+    .PARAMETER WordCount
+        How many words (default 4).
+    .PARAMETER Words
+        The list to draw from (default: the built-in list above).
+    #>
+    param(
+        [int]$WordCount = 4,
+        [string[]]$Words = $script:ImpactPasswordWords
+    )
+    $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $chosen = for ($i = 0; $i -lt $WordCount; $i++) {
+            $Words[(Get-ImpactRandomIndex -Generator $generator -Count $Words.Count)]
+        }
+    } finally {
+        $generator.Dispose()
+    }
+    return (@($chosen) -join '-')
+}
+
+function Get-ImpactRememberedPasswordPath {
+    <#
+    .SYNOPSIS
+        The file with the remembered RStudio password: ~/.impact_gui/rstudio-password.json
+        (IMPACT_PASSWORD_FILE replaces the path, for the tests).
+    .NOTES
+        A file of its own, so that settings.json and tunnels.json never hold a password
+        (spec 7.5).
+    #>
+    if ($env:IMPACT_PASSWORD_FILE) { return $env:IMPACT_PASSWORD_FILE }
+    return (Join-Path (Join-Path $HOME '.impact_gui') 'rstudio-password.json')
+}
+
+# Tests on other systems than Windows replace the Windows data protection with a script
+# block pair @{ Protect = { param($Text) ... }; Unprotect = { param($Protected) ... } }.
+$script:ImpactPasswordProtector = $null
+
+function Test-ImpactPasswordRememberingAvailable {
+    <#
+    .SYNOPSIS
+        Can the password be remembered on this PC? $true on Windows (or with the test
+        replacement), $false elsewhere; the GUI then hides the tick box.
+    #>
+    if ($script:ImpactPasswordProtector) { return $true }
+    return ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+}
+
+function Protect-ImpactText {
+    <#
+    .SYNOPSIS
+        Encrypts a text for the signed-in Windows user (Windows data protection, "DPAPI").
+    .DESCRIPTION
+        ConvertFrom-SecureString without a key uses the data protection of Windows: the
+        result can only be decrypted by the same Windows user on the same PC. The result is
+        a text of hexadecimal digits.
+    #>
+    param([Parameter(Mandatory)][string]$Text)
+    if ($script:ImpactPasswordProtector) { return [string](& $script:ImpactPasswordProtector.Protect $Text) }
+    $secure = ConvertTo-SecureString -String $Text -AsPlainText -Force
+    return (ConvertFrom-SecureString -SecureString $secure)
+}
+
+function Unprotect-ImpactText {
+    <#
+    .SYNOPSIS
+        The reverse of Protect-ImpactText. Throws when the text was protected by another
+        Windows user or on another PC.
+    #>
+    param([Parameter(Mandatory)][string]$Protected)
+    if ($script:ImpactPasswordProtector) { return [string](& $script:ImpactPasswordProtector.Unprotect $Protected) }
+    $secure = ConvertTo-SecureString -String $Protected
+    # NetworkCredential turns the SecureString back into a plain string.
+    return ([System.Net.NetworkCredential]::new('', $secure).Password)
+}
+
+function Save-ImpactRememberedPassword {
+    <#
+    .SYNOPSIS
+        Remembers the RStudio password of one GitHub user on this PC, encrypted for the
+        signed-in Windows user (spec 7.8).
+    .DESCRIPTION
+        The file holds the user name and the encrypted password; one user at a time (the
+        person who works at this Windows account). Returns $true when the file was written.
+        Never throws: remembering is a convenience and must not stop a session.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$UserName,
+        [Parameter(Mandatory)][string]$Password
+    )
+    if (-not (Test-ImpactPasswordRememberingAvailable)) { return $false }
+    $passwordFile = Get-ImpactRememberedPasswordPath
+    try {
+        # Encrypt first, outside the lock (the scope rules let the script block see it).
+        $protectedText = Protect-ImpactText -Text $Password
+        $owner = $UserName.ToLowerInvariant()
+        return [bool](Invoke-WithImpactFileLock -Path $passwordFile -Action {
+            Write-ImpactJsonFile -Path $passwordFile -Data @{ UserName = $owner; Protected = $protectedText }
+            return $true
+        })
+    } catch {
+        Write-Log "The password could not be remembered on this PC: $($_.Exception.Message)" 'Warn'
+        return $false
+    }
+}
+
+function Get-ImpactRememberedPassword {
+    <#
+    .SYNOPSIS
+        The remembered RStudio password of this GitHub user, or $null.
+    .DESCRIPTION
+        $null when nothing is remembered, when it belongs to another user name, or when it
+        cannot be decrypted (for example a file copied from another PC or Windows user).
+    #>
+    param([Parameter(Mandatory)][string]$UserName)
+    if (-not (Test-ImpactPasswordRememberingAvailable)) { return $null }
+    $passwordFile = Get-ImpactRememberedPasswordPath
+    try {
+        $data = Invoke-WithImpactFileLock -Path $passwordFile -Action { Read-ImpactJsonFile -Path $passwordFile }
+    } catch {
+        Write-Log "The remembered password could not be read: $($_.Exception.Message)" 'Warn'
+        return $null
+    }
+    if (-not ($data -is [hashtable]) -or $data['NewerFormat'] -or -not $data['Protected']) { return $null }
+    if ([string]$data['UserName'] -ne $UserName.ToLowerInvariant()) { return $null }
+    try {
+        return (Unprotect-ImpactText -Protected ([string]$data['Protected']))
+    } catch {
+        Write-Log 'The remembered password could not be decrypted (another PC or Windows user); it is not used.' 'Warn'
+        return $null
+    }
+}
+
+function Remove-ImpactRememberedPassword {
+    <#
+    .SYNOPSIS
+        Forgets the remembered password (deletes the file). Never throws.
+    #>
+    $passwordFile = Get-ImpactRememberedPasswordPath
+    try {
+        [void](Invoke-WithImpactFileLock -Path $passwordFile -Action {
+            if (Test-Path -LiteralPath $passwordFile) { Remove-Item -LiteralPath $passwordFile -Force -ErrorAction Stop }
+        })
+    } catch {
+        Write-Log "The remembered password could not be removed: $($_.Exception.Message)" 'Warn'
+    }
+}
+
+function ConvertTo-ImpactChpasswdInput {
+    <#
+    .SYNOPSIS
+        The bytes that the password command 'chpasswd' reads: 'rstudio:<password>' and a
+        line end, in UTF-8.
+    .DESCRIPTION
+        chpasswd reads one line 'user:password' per account and stores only a one-way code
+        of the password. The line ends with LF only: a CR (as Windows adds when PowerShell
+        pipes text to a program) would become part of the password. A password with a
+        line break or another control character is refused, because it would split the
+        line; the dialogs never accept one (Get-RStudioPasswordProblem).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Password,
+        [string]$Account = 'rstudio'
+    )
+    if ($Password -match '[\x00-\x1f\x7f]') { throw 'The password contains a control character.' }
+    return [System.Text.UTF8Encoding]::new($false).GetBytes("${Account}:$Password`n")
+}
+
+function Invoke-ImpactNativeWithInput {
+    <#
+    .SYNOPSIS
+        Runs a program, writes the given bytes to its standard input and returns its exit
+        code and output.
+    .DESCRIPTION
+        Used to hand a password to a program without putting it on a command line (which
+        every user of a computer can read) and without PowerShell's text conversion of
+        pipes (its encoding and its line ends). The output of the program is read while it
+        runs, so a program with a lot of output cannot block. After TimeoutSeconds the
+        program is ended and the exit code is -1.
+    .OUTPUTS
+        @{ ExitCode = <int>; Output = <stdout and stderr as one text> }
+    #>
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [byte[]]$InputBytes = @(),
+        [int]$TimeoutSeconds = 60
+    )
+    $command = Get-Command -Name $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $command.Source
+    # ArgumentList passes every argument as it is (no quoting rules to get wrong).
+    foreach ($argument in $ArgumentList) { $startInfo.ArgumentList.Add($argument) }
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        try {
+            $process.StandardInput.BaseStream.Write($InputBytes, 0, $InputBytes.Length)
+            $process.StandardInput.BaseStream.Flush()
+        } catch [System.IO.IOException] {
+            # The program ended before it read its input; its exit code tells why.
+        }
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch { }
+            return @{ ExitCode = -1; Output = "The program did not end within $TimeoutSeconds seconds." }
+        }
+        $process.WaitForExit()
+        $text = (@($stdoutTask.Result, $stderrTask.Result) | Where-Object { $_ }) -join "`n"
+        return @{ ExitCode = $process.ExitCode; Output = $text.Trim() }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Set-ImpactContainerPassword {
+    <#
+    .SYNOPSIS
+        Sets the RStudio password inside the running container (spec 7.8).
+    .DESCRIPTION
+        Runs 'docker exec -i --user root <container> chpasswd' and writes the line
+        'rstudio:<password>' to its standard input. In REMOTE the Docker command goes
+        through the encrypted SSH connection of the Docker context, so the password reaches
+        the container without appearing in a command line, in the container's settings or
+        in its log; chpasswd keeps only a one-way code. RStudio checks the login against
+        that code, so the new password works at once.
+        Used after the start in REMOTE and by "Set new password" in both modes.
+    .OUTPUTS
+        @{ Ok = $true|$false; Message = <text for the person, on failure> }
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [Parameter(Mandatory)][string]$Password
+    )
+    try {
+        $inputBytes = ConvertTo-ImpactChpasswdInput -Password $Password
+    } catch {
+        return @{ Ok = $false; Message = 'The password contains a line break or another control character. Please choose another one.' }
+    }
+    $arguments = @(Get-DockerContextArgs -State $State) + @('exec', '-i', '--user', 'root', $State.ContainerName, 'chpasswd')
+    try {
+        $result = Invoke-ImpactNativeWithInput -FilePath 'docker' -ArgumentList $arguments -InputBytes $inputBytes -TimeoutSeconds 60
+    } catch {
+        return @{ Ok = $false; Message = "Docker could not be run: $($_.Exception.Message)" }
+    }
+    if ($result.ExitCode -eq 0) {
+        Write-Log "RStudio password set inside container $($State.ContainerName)." 'Info'
+        return @{ Ok = $true; Message = '' }
+    }
+    # chpasswd does not repeat the password, but the output is masked all the same.
+    $outputText = ([string]$result.Output).Replace($Password, '***')
+    Write-Log "Setting the RStudio password failed (exit $($result.ExitCode)): $outputText" 'Error'
+    return @{ Ok = $false; Message = "The RStudio password could not be set inside the container:`n`n$outputText" }
+}
+
+function Wait-ImpactContainerReady {
+    <#
+    .SYNOPSIS
+        Waits until the start-up of the container has finished: the ready marker
+        /run/impact-ready of docker_setup version 2 (spec 7.2 step 7 and 8.2).
+    .DESCRIPTION
+        Asks the container every PollSeconds, at most MaxSeconds (default 60). The
+        password is set only after the marker exists, because the image's own start-up
+        sets a password of its own and would replace one that was set earlier.
+        An image without the script zz-impact-ready was built from an older docker_setup;
+        the wait then ends at once.
+    .OUTPUTS
+        @{ Ok; Kind = 'Ready'|'OldImage'|'Stopped'|'Timeout'; LogTail = <last log lines> }
+        LogTail is filled when Ok is $false. A line in which the image announces its own
+        start-up password is masked.
+    #>
+    param(
+        [Parameter(Mandatory)][pscustomobject]$State,
+        [int]$MaxSeconds = 60,
+        [int]$PollSeconds = 2
+    )
+    $probe = 'if [ -f /run/impact-ready ]; then echo IMPACT_READY; elif [ -e /etc/cont-init.d/zz-impact-ready ]; then echo IMPACT_WAIT; else echo IMPACT_OLD; fi'
+    $ctx = @(Get-DockerContextArgs -State $State)
+    $deadline = [DateTime]::UtcNow.AddSeconds($MaxSeconds)
+    $kind = 'Timeout'
+    while ($true) {
+        $answer = (@(& docker @ctx exec $State.ContainerName sh -c $probe 2>&1) -join "`n")
+        $exitCode = $LASTEXITCODE
+        if ($answer -match 'IMPACT_READY') { return @{ Ok = $true; Kind = 'Ready'; LogTail = '' } }
+        if ($answer -match 'IMPACT_OLD') { $kind = 'OldImage'; break }
+        if ($exitCode -ne 0 -and $answer -match 'is not running|No such container') { $kind = 'Stopped'; break }
+        if ([DateTime]::UtcNow -ge $deadline) { $kind = 'Timeout'; break }
+        if ($PollSeconds -gt 0) { Start-Sleep -Seconds $PollSeconds }
+    }
+    $logLines = @(& docker @ctx logs --tail 15 $State.ContainerName 2>&1 | ForEach-Object {
+        if ("$_" -match '(?i)password is set to') { '(line with the start-up password hidden)' } else { "$_" }
+    })
+    Write-Log "Container $($State.ContainerName) not ready ($kind). Last log lines: $($logLines -join ' | ')" 'Error'
+    return @{ Ok = $false; Kind = $kind; LogTail = ($logLines -join "`n") }
+}
+
+function Get-ImpactNotReadyMessage {
+    <#
+    .SYNOPSIS
+        The message for a container whose start-up did not finish (Wait-ImpactContainerReady).
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Result,
+        [int]$MaxSeconds = 60
+    )
+    $intro = switch ($Result.Kind) {
+        'OldImage' { "The image of this model was built from an older docker_setup that does not tell IMPACT when its start-up has finished. Update docker_setup in the repository (the button 'Update docker_setup' in the repository list), tick 'Rebuild image' and start again." }
+        'Stopped'  { 'The container stopped during its start-up.' }
+        default    { "The start-up of the container did not finish within $MaxSeconds seconds." }
+    }
+    $text = "$intro`n`nThe container was stopped."
+    if ($Result.LogTail) { $text += "`n`nLast lines of the container log:`n$($Result.LogTail)" }
+    return $text
+}
+
+function Show-ImpactNewPasswordDialog {
+    <#
+    .SYNOPSIS
+        Asks for a new RStudio password, twice and masked, with a "Suggest" button.
+        Returns the password, or $null when the person cancels (always $null in
+        NonInteractive mode).
+    #>
+    param([string]$UserName)
+    if ($script:NonInteractive) {
+        Write-Log 'NonInteractive: no new password asked.' 'Info'
+        return $null
+    }
+    $form = New-Object System.Windows.Forms.Form -Property @{
+        Text = 'Set new RStudio password'
+        Size = New-Object System.Drawing.Size(470,260)
+        StartPosition = 'CenterScreen'
+        FormBorderStyle = 'FixedDialog'
+        MaximizeBox = $false
+        MinimizeBox = $false
+    }
+    Set-FormCenterOnCurrentScreen -Form $form
+    Apply-ThemeToForm -Form $form
+    $intro = New-Object System.Windows.Forms.Label -Property @{
+        Text = "The new password works from now on, also for this session. A good form is four random words: press 'Suggest'."
+        Location = New-Object System.Drawing.Point(14,12); Size = New-Object System.Drawing.Size(430,40)
+    }
+    Style-Label -Label $intro
+    $form.Controls.Add($intro)
+    $labelNew = New-Object System.Windows.Forms.Label -Property @{ Text = 'New password'; Location = New-Object System.Drawing.Point(14,64); Size = New-Object System.Drawing.Size(120,22) }
+    $labelRepeat = New-Object System.Windows.Forms.Label -Property @{ Text = 'Repeat'; Location = New-Object System.Drawing.Point(14,100); Size = New-Object System.Drawing.Size(120,22) }
+    Style-Label -Label $labelNew -Style ([System.Drawing.FontStyle]::Bold)
+    Style-Label -Label $labelRepeat -Style ([System.Drawing.FontStyle]::Bold)
+    $textNew = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(140,62); Size = New-Object System.Drawing.Size(200,26); UseSystemPasswordChar = $true }
+    $textRepeat = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(140,98); Size = New-Object System.Drawing.Size(200,26); UseSystemPasswordChar = $true }
+    Style-TextBox -TextBox $textNew
+    Style-TextBox -TextBox $textRepeat
+    $buttonSuggest = New-Object System.Windows.Forms.Button -Property @{ Text = 'Suggest'; Location = New-Object System.Drawing.Point(350,60); Size = New-Object System.Drawing.Size(90,30) }
+    Style-Button -Button $buttonSuggest -Variant 'secondary'
+    $buttonSuggest.Add_Click({
+        $suggestion = New-ImpactPasswordSuggestion
+        $textNew.Text = $suggestion
+        $textRepeat.Text = $suggestion
+        [System.Windows.Forms.MessageBox]::Show("Suggested password:`n`n$suggestion`n`nWrite it down or remember it now; IMPACT does not show it again.", 'Suggested password', 'OK', 'Information') | Out-Null
+    })
+    $buttonOK = New-Object System.Windows.Forms.Button -Property @{ Text = 'Set password'; Location = New-Object System.Drawing.Point(140,150); Size = New-Object System.Drawing.Size(120,34) }
+    $buttonCancel = New-Object System.Windows.Forms.Button -Property @{ Text = 'Cancel'; Location = New-Object System.Drawing.Point(270,150); Size = New-Object System.Drawing.Size(100,34); DialogResult = [System.Windows.Forms.DialogResult]::Cancel }
+    Style-Button -Button $buttonOK -Variant 'primary'
+    Style-Button -Button $buttonCancel -Variant 'secondary'
+    foreach ($control in @($labelNew, $labelRepeat, $textNew, $textRepeat, $buttonSuggest, $buttonOK, $buttonCancel)) { $form.Controls.Add($control) }
+    $form.AcceptButton = $buttonOK
+    $form.CancelButton = $buttonCancel
+    # A hashtable, because the click handler runs in its own scope.
+    $accepted = @{ Password = $null }
+    $buttonOK.Add_Click({
+        if ($textNew.Text -cne $textRepeat.Text) {
+            [System.Windows.Forms.MessageBox]::Show('The two passwords differ.', 'Set new RStudio password', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $problem = Get-RStudioPasswordProblem -Password $textNew.Text -UserName $UserName
+        if ($problem) {
+            [System.Windows.Forms.MessageBox]::Show($problem, 'Choose another RStudio password', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $accepted.Password = $textNew.Text
+        $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $form.Close()
+    })
+    [void]$form.ShowDialog()
+    return $accepted.Password
 }
 
 function Show-CredentialDialog {
@@ -2197,7 +2703,7 @@ function Show-CredentialDialog {
 
     $form = New-Object System.Windows.Forms.Form -Property @{
         Text = 'Remote Access - IMPACT NCD Germany'
-        Size = New-Object System.Drawing.Size(540,390)
+        Size = New-Object System.Drawing.Size(540,420)
         StartPosition = 'CenterScreen'
         FormBorderStyle = 'FixedDialog'
         MaximizeBox = $false
@@ -2227,8 +2733,7 @@ function Show-CredentialDialog {
     $fontSmall   = New-Object System.Drawing.Font('Segoe UI', 8, [System.Drawing.FontStyle]::Regular)
 
     # The wording makes clear that the password is a NEW one for RStudio and NOT the
-    # GitHub password. People typed their GitHub password here, and this password can be
-    # read by colleagues (docker inspect, files of the shared workstation account).
+    # GitHub password: people typed their GitHub password here before.
     $rtbInstruction.SelectionFont = $fontHeading
     $rtbInstruction.SelectionColor = $palette.Text
     $rtbInstruction.AppendText("Enter your GitHub username and choose a NEW password for RStudio.`n`n")
@@ -2243,10 +2748,10 @@ function Show-CredentialDialog {
     $rtbInstruction.AppendText('RStudio password: ')
     $rtbInstruction.SelectionFont = $fontRegular
     $rtbInstruction.SelectionColor = $palette.Text
-    $rtbInstruction.AppendText("a NEW password of at least 8 characters. You will use it to log in to RStudio Server in your web browser.`n")
+    $rtbInstruction.AppendText("a NEW password of at least 8 characters, for the RStudio login in your web browser. A good form is four random words: press 'Suggest'.`n")
     $rtbInstruction.SelectionFont = $fontBold
     $rtbInstruction.SelectionColor = $palette.Danger
-    $rtbInstruction.AppendText("Do NOT use your GitHub password (or any password you use elsewhere): colleagues with access to the workstation can read this password.`n")
+    $rtbInstruction.AppendText("Do NOT use your GitHub password or any password you use elsewhere.`n")
     $rtbInstruction.SelectionFont = $fontSmall
     $rtbInstruction.SelectionColor = $palette.Muted
     $rtbInstruction.AppendText('(The username is checked on github.com and converted to lowercase.)')
@@ -2272,16 +2777,42 @@ function Show-CredentialDialog {
     $labelPass = New-Object System.Windows.Forms.Label -Property @{ Text = 'RStudio password'; Location = New-Object System.Drawing.Point(14,255); Size = New-Object System.Drawing.Size(150,22) }
     Style-Label -Label $labelPass -Style ([System.Drawing.FontStyle]::Bold)
     $form.Controls.Add($labelPass)
-    $textPass = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(170,253); Size = New-Object System.Drawing.Size(330,26); UseSystemPasswordChar = $true }
+    # The box is masked (UseSystemPasswordChar) and never shows the password in plain text.
+    $textPass = New-Object System.Windows.Forms.TextBox -Property @{ Location = New-Object System.Drawing.Point(170,253); Size = New-Object System.Drawing.Size(232,26); UseSystemPasswordChar = $true }
     Style-TextBox -TextBox $textPass
-    if ($State.Password) { $textPass.Text = [string]$State.Password }
     $form.Controls.Add($textPass)
 
-    $buttonOK = New-Object System.Windows.Forms.Button -Property @{ Text = 'Continue'; Location = New-Object System.Drawing.Point(170,298); Size = New-Object System.Drawing.Size(110,34) }
+    # "Suggest" (spec 7.1): four random words. They are shown once in a message, so that
+    # the person can note them, and then only masked.
+    $buttonSuggest = New-Object System.Windows.Forms.Button -Property @{ Text = 'Suggest'; Location = New-Object System.Drawing.Point(410,251); Size = New-Object System.Drawing.Size(90,30) }
+    Style-Button -Button $buttonSuggest -Variant 'secondary'
+    $buttonSuggest.Add_Click({
+        $suggestion = New-ImpactPasswordSuggestion
+        $textPass.Text = $suggestion
+        [System.Windows.Forms.MessageBox]::Show("Suggested password:`n`n$suggestion`n`nWrite it down or remember it now; IMPACT does not show it again.", 'Suggested password', 'OK', 'Information') | Out-Null
+    })
+    $form.Controls.Add($buttonSuggest)
+
+    # "Remember on this PC" (spec 7.8): the password is stored encrypted for the signed-in
+    # Windows user (Save-ImpactRememberedPassword) and filled in, masked, next time. Only
+    # shown where that protection exists (Windows).
+    $canRemember = Test-ImpactPasswordRememberingAvailable
+    $chkRemember = New-Object System.Windows.Forms.CheckBox -Property @{ Text = 'Remember on this PC'; Location = New-Object System.Drawing.Point(170,286); Size = New-Object System.Drawing.Size(330,22); Visible = $canRemember }
+    Style-CheckBox -CheckBox $chkRemember
+    $form.Controls.Add($chkRemember)
+    # Pre-fill: the password entered before "Back", else the remembered one of this user.
+    # The tick stays set while a password of this user is remembered.
+    $remembered = $null
+    if ($canRemember -and $textUser.Text) { $remembered = Get-ImpactRememberedPassword -UserName $textUser.Text }
+    if ($State.Password) { $textPass.Text = [string]$State.Password }
+    elseif ($remembered) { $textPass.Text = $remembered }
+    if ($remembered) { $chkRemember.Checked = $true }
+
+    $buttonOK = New-Object System.Windows.Forms.Button -Property @{ Text = 'Continue'; Location = New-Object System.Drawing.Point(170,322); Size = New-Object System.Drawing.Size(110,34) }
     Style-Button -Button $buttonOK -Variant 'primary'
     $form.Controls.Add($buttonOK)
 
-    $buttonCancel = New-Object System.Windows.Forms.Button -Property @{ Text = 'Cancel'; Location = New-Object System.Drawing.Point(290,298); Size = New-Object System.Drawing.Size(110,34); DialogResult = [System.Windows.Forms.DialogResult]::Cancel }
+    $buttonCancel = New-Object System.Windows.Forms.Button -Property @{ Text = 'Cancel'; Location = New-Object System.Drawing.Point(290,322); Size = New-Object System.Drawing.Size(110,34); DialogResult = [System.Windows.Forms.DialogResult]::Cancel }
     Style-Button -Button $buttonCancel -Variant 'secondary'
     $form.Controls.Add($buttonCancel)
 
@@ -2360,8 +2891,16 @@ function Show-CredentialDialog {
 
     $State.UserName = $accepted.UserName
     $State.Password = $textPass.Text
-    # Remember the name for the next session (the password is never stored here).
+    # Remember the name for the next session (settings.json never holds the password).
     [void](Save-ImpactSettings -UserName $State.UserName)
+    # The password: remembered encrypted when the box is ticked, forgotten when it is not.
+    if ($canRemember) {
+        if ($chkRemember.Checked) {
+            [void](Save-ImpactRememberedPassword -UserName $State.UserName -Password $State.Password)
+        } else {
+            Remove-ImpactRememberedPassword
+        }
+    }
 
     Write-Log "Credentials collected for user $($State.UserName)" 'Info'
     return 'next'
@@ -5650,8 +6189,12 @@ function Build-DockerRunCommand {
     } else {
         @('-e',"IMPACT_UID=$ContainerUid",'-e',"IMPACT_GID=$ContainerGid")
     }
-    $dockerArgs = @('run','-d','--rm','--name',$State.ContainerName,
-        '-e',"PASSWORD=$($State.Password)",
+    # The RStudio password (spec 7.8). LOCAL: as in version 2.0, in the container's
+    # settings on the person's own PC. REMOTE: not in the settings, where every account with
+    # Docker rights could read it; the GUI sets it after the start-up through the encrypted
+    # connection (Set-ImpactContainerPassword).
+    $passwordArgs = if ($State.ContainerLocation -eq 'LOCAL') { @('-e',"PASSWORD=$($State.Password)") } else { @() }
+    $dockerArgs = @('run','-d','--rm','--name',$State.ContainerName) + $passwordArgs + @(
         '-e','DISABLE_AUTH=false') + $idArgs + @(
         '-e',"CONTAINER_REPO_NAME=$($State.SelectedRepo)",
         '-e','SYNC_ENABLED=false',
@@ -6209,6 +6752,18 @@ Export-ModuleMember -Function @(
     'Invoke-ImpactStorageRoutine'
     'Show-ImpactMessage'
     'Show-ImpactChoice'
+    'New-ImpactPasswordSuggestion'
+    'Get-ImpactRememberedPasswordPath'
+    'Test-ImpactPasswordRememberingAvailable'
+    'Save-ImpactRememberedPassword'
+    'Get-ImpactRememberedPassword'
+    'Remove-ImpactRememberedPassword'
+    'ConvertTo-ImpactChpasswdInput'
+    'Invoke-ImpactNativeWithInput'
+    'Set-ImpactContainerPassword'
+    'Wait-ImpactContainerReady'
+    'Get-ImpactNotReadyMessage'
+    'Show-ImpactNewPasswordDialog'
     'Test-ImpactSessionTunnel'
     'Stop-ImpactSessionTunnel'
     'Find-ImpactTunnelRecord'

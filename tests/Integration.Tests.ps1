@@ -314,7 +314,7 @@ Describe 'Test-DockerDaemonReady' -Tag Integration {
 #  Get-ContainerRuntimeInfo (mocked docker inspect)
 # ═══════════════════════════════════════════════════════════════════════════════
 Describe 'Get-ContainerRuntimeInfo with mock' -Tag Integration {
-    It 'Extracts password and port from docker inspect output' {
+    It 'Extracts the port from docker inspect output and does not read the password back' {
         $state = New-TestSessionState
         $state.ContainerName = 'impact-testuser'
 
@@ -336,7 +336,7 @@ Describe 'Get-ContainerRuntimeInfo with mock' -Tag Integration {
         } -ModuleName 'IMPACT_Docker_GUI'
 
         $info = Get-ContainerRuntimeInfo -State $state
-        $info.Password | Should -Be 'TestSecret'
+        $info.Password | Should -BeNullOrEmpty
         $info.Port | Should -Be '8787'
     }
 }
@@ -489,7 +489,8 @@ synthpop_dir: /srv/model-storage/Base/inputs/synthpop
         # Essentials
         $joined | Should -Match '^run -d --rm'
         $joined | Should -Match '--name IMPACTncd_Germany_remuser'
-        $joined | Should -Match 'PASSWORD=RemPass!'
+        # Spec 7.8: REMOTE starts without the password; it is set afterwards.
+        $joined | Should -Not -Match 'PASSWORD='
 
         # Remote-only high-compute flags
         $joined | Should -Match '--cpus 32'
@@ -1580,7 +1581,7 @@ Describe 'Get-ContainerRuntimeInfo labels and mounts (mocked docker)' -Tag Integ
 
         $state = New-TestSessionState -Location 'REMOTE@10.0.0.1'
         $info = Get-ContainerRuntimeInfo -State $state
-        $info.Password       | Should -Be 'Secret1'
+        $info.Password       | Should -BeNullOrEmpty
         $info.Port           | Should -Be '8790'
         $info.UseVolumes     | Should -BeTrue
         $info.OutputDir      | Should -Be '/mnt/out'

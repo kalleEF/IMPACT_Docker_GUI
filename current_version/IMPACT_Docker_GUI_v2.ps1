@@ -1133,7 +1133,6 @@ function Get-ContainerStatus {
         # Always inspect the container itself: it is the most reliable source and, through
         # its labels and mounts, the only one that also works for LOCAL containers (F04).
         $runtime = Get-ContainerRuntimeInfo -State $State
-        if ($runtime.Password) { $State.Metadata.Recovered.Password = $runtime.Password }
         if ($runtime.Port) { $State.Metadata.Recovered.Port = $runtime.Port }
         if ($null -ne $runtime.UseVolumes) {
             $State.Metadata.Recovered.UseVolumes = [bool]$runtime.UseVolumes
@@ -1205,10 +1204,9 @@ function Show-ContainerManager {
     }
     if ($isRunning) {
         $portDisplay = if ($State.Metadata.Recovered.Port) { ($State.Metadata.Recovered.Port -split '\s+')[0] } else { '8787' }
-        $passDisplay = if ($State.Metadata.Recovered.Password) { $State.Metadata.Recovered.Password } else { $State.Password }
         $hostDisplay = Get-ImpactSessionAddress -State $State -Port $portDisplay
-        $maskedPass = [string]::new([char]0x2022, [Math]::Max($passDisplay.Length, 6))
-        [System.Windows.Forms.MessageBox]::Show("Container '$($State.ContainerName)' already running.`n`nURL: $hostDisplay`nUser: rstudio`nPassword: $maskedPass","Container already running",'OK','Information') | Out-Null
+        # Spec 7.8: the password is never displayed (and reconnecting needs none).
+        [System.Windows.Forms.MessageBox]::Show("Container '$($State.ContainerName)' already running.`n`nURL: $hostDisplay`nUser: rstudio`nPassword: the one you chose for this container","Container already running",'OK','Information') | Out-Null
         Write-Log "Resumed existing container $($State.ContainerName) at $hostDisplay" 'Info'
         $State.Metadata.ActiveRepoPath = if ($State.ContainerLocation -eq 'LOCAL') { $State.Paths.LocalRepo } else { $State.Paths.RemoteRepo }
         $State.Metadata.ActiveIsRemote = ($State.ContainerLocation -like 'REMOTE@*')
@@ -1315,14 +1313,31 @@ function Show-ContainerManager {
     $form.Controls.Add($chkRebuild)
     $form.Controls.Add($chkHigh)
 
-    # F85: the password in the info box is hidden by default, so it is not exposed when
-    # the screen is shared. This box reveals it when the user needs to read it.
     # $uiState is a hashtable so the event handlers below can change it (a plain
     # variable assigned inside a handler would only change a local copy).
-    $uiState = @{ ShowPassword = $false; Status = 'STOPPED'; Address = $null }
-    $chkShowPass = New-Object System.Windows.Forms.CheckBox -Property @{ Text='Show password'; Location=New-Object System.Drawing.Point(300,272); Size=New-Object System.Drawing.Size(200,22) }
-    Style-CheckBox -CheckBox $chkShowPass
-    $form.Controls.Add($chkShowPass)
+    $uiState = @{ Status = 'STOPPED'; Address = $null }
+    # Spec 7.8: the password is never displayed. "Set new password" replaces the old
+    # "Show password" box: it sets a new password inside the running container, for
+    # example when the person forgot theirs. Enabled only while the container runs.
+    $btnNewPass = New-Object System.Windows.Forms.Button -Property @{ Text='Set new password'; Location=New-Object System.Drawing.Point(300,268); Size=New-Object System.Drawing.Size(150,28); Enabled=$false }
+    Style-Button -Button $btnNewPass -Variant 'secondary'
+    $btnNewPass.Add_Click({
+        $newPassword = Show-ImpactNewPasswordDialog -UserName $State.UserName
+        if (-not $newPassword) { return }
+        $set = Set-ImpactContainerPassword -State $State -Password $newPassword
+        if (-not $set.Ok) {
+            [System.Windows.Forms.MessageBox]::Show($set.Message, 'Password not changed', 'OK', 'Error') | Out-Null
+            return
+        }
+        # The next Start of this window uses the new password too, and a remembered
+        # password of this user follows the change.
+        $State.Password = $newPassword
+        if (Get-ImpactRememberedPassword -UserName $State.UserName) {
+            [void](Save-ImpactRememberedPassword -UserName $State.UserName -Password $newPassword)
+        }
+        [System.Windows.Forms.MessageBox]::Show('The new password works from now on. When RStudio asks you to log in, use the new password.', 'Password changed', 'OK', 'Information') | Out-Null
+    })
+    $form.Controls.Add($btnNewPass)
 
     $lblPort = New-Object System.Windows.Forms.Label -Property @{ Text='Port (8787-8799)'; Location=New-Object System.Drawing.Point(20,304); Size=New-Object System.Drawing.Size(110,22) }
     $defaultPort = if ($State.Metadata.Recovered.Port) { $State.Metadata.Recovered.Port } else { Get-NextAvailablePort -UsedPorts $State.Ports.Used }
@@ -1476,14 +1491,12 @@ function Show-ContainerManager {
         param($Status)
         $info.Clear()
         $palette = Get-ThemePalette
-        # Remember the status so the 'Show password' box can redraw the same view.
+        # Remember the status so the buttons can redraw the same view.
         $uiState.Status = $Status
+        $btnNewPass.Enabled = ($Status -eq 'RUNNING')
 
-        $passDisplay = if ($State.Metadata.Recovered.Password) { $State.Metadata.Recovered.Password } else { $State.Password }
-        if (-not $uiState.ShowPassword) {
-            # Fixed number of dots, so not even the password length is shown.
-            $passDisplay = ([string]::new([char]0x2022, 8)) + "   (tick 'Show password' to see it)"
-        }
+        # Spec 7.8: the password itself is never shown.
+        $passDisplay = 'the one you chose (Set new password changes it)'
         $portDisplay = if ($State.Metadata.ActivePort) { $State.Metadata.ActivePort } elseif ($State.Metadata.Recovered.Port) { ($State.Metadata.Recovered.Port -split '\s+')[0] } else { '8787' }
         $hostDisplay = Get-ImpactSessionAddress -State $State -Port $portDisplay
         # The two address buttons work on this address, and only while the container runs.
@@ -1615,11 +1628,6 @@ function Show-ContainerManager {
             $lblStatus.Text = 'All RStudio ports (8787-8799) are in use. Stop another container before you click Start.'
         }
     }
-
-    $chkShowPass.Add_CheckedChanged({
-        $uiState.ShowPassword = $chkShowPass.Checked
-        Update-InfoBox -Status $uiState.Status
-    })
 
     # The code of the Start button. It is kept in a variable (instead of directly inside
     # $btnStart.Add_Click) so that Invoke-ManagerButtonAction, further below, can run it
@@ -2392,6 +2400,24 @@ function Show-ContainerManager {
             & $removeFreshVolumes
             [System.Windows.Forms.MessageBox]::Show($friendlyError, 'Container start failed', 'OK', 'Error') | Out-Null
             return
+        }
+
+        # REMOTE (spec 7.2 steps 7 and 8): wait until the image's start-up has finished,
+        # then set the RStudio password through the encrypted connection. The container
+        # was started without it (Build-DockerRunCommand), so it never holds a readable
+        # copy. A container that does not get the password is of no use and is stopped.
+        if ($State.ContainerLocation -ne 'LOCAL') {
+            $lblStatus.Text = 'Waiting for the start-up of the container...'
+            $ready = Wait-ImpactContainerReady -State $State
+            $passwordSet = $null
+            if ($ready.Ok) { $passwordSet = Set-ImpactContainerPassword -State $State -Password $State.Password }
+            $lblStatus.Text = ''
+            if (-not $ready.Ok -or -not $passwordSet.Ok) {
+                & docker @(Get-DockerContextArgs -State $State) stop $State.ContainerName 2>&1 | Out-Null
+                $failText = if (-not $ready.Ok) { Get-ImpactNotReadyMessage -Result $ready } else { "$($passwordSet.Message)`n`nThe container was stopped." }
+                [System.Windows.Forms.MessageBox]::Show($failText, 'Container start failed', 'OK', 'Error') | Out-Null
+                return
+            }
         }
 
         # Prepare SSH for git inside the container (Get-ContainerSshSetupCommand):
