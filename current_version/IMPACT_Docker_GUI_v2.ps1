@@ -1276,6 +1276,7 @@ function Show-ContainerManager {
     }
 
     $isRunning = $State.Metadata.ContainerRunning
+    $portUnknown = $false   # set below for a running container whose port Docker did not tell
     if (-not $isRunning) {
         # Nothing is running for this repo, so forget the port and volume mode of a
         # container from earlier in this session (for example after Stop and Back),
@@ -1284,13 +1285,6 @@ function Show-ContainerManager {
         $State.Metadata.ActiveUseVolumes = $false
     }
     if ($isRunning) {
-        $portDisplay = if ($State.Metadata.Recovered.Port) { ($State.Metadata.Recovered.Port -split '\s+')[0] } else { '8787' }
-        $hostDisplay = Get-ImpactSessionAddress -State $State -Port $portDisplay
-        # Spec 7.8: the password is never displayed (and reconnecting needs none).
-        [System.Windows.Forms.MessageBox]::Show("Container '$($State.ContainerName)' already running.`n`nURL: $hostDisplay`nUser: rstudio`nPassword: the one you chose for this container","Container already running",'OK','Information') | Out-Null
-        Write-Log "Resumed existing container $($State.ContainerName) at $hostDisplay" 'Info'
-        $State.Metadata.ActiveRepoPath = if ($State.ContainerLocation -eq 'LOCAL') { $State.Paths.LocalRepo } else { $State.Paths.RemoteRepo }
-        $State.Metadata.ActiveIsRemote = ($State.ContainerLocation -like 'REMOTE@*')
         # F84: which folder does the running container really use? Get-ContainerStatus may
         # already have read the label into Recovered.RepoPath; if it did not collect that
         # key at all, ask the container directly (one extra 'docker inspect').
@@ -1300,6 +1294,32 @@ function Show-ContainerManager {
         } else {
             try { $labelRepoPath = (Get-ContainerRuntimeInfo -State $State).RepoPath } catch { $labelRepoPath = $null }
         }
+        # Spec 7.2: in REMOTE a running container whose repository folder lies outside the
+        # person's REPO_BASE is not managed. Containers of version 2.1 always record their
+        # folder (label impact.repo_path); one without it, or with a folder elsewhere, was
+        # started by version 2.0 from the shared account, and its work lies in that folder.
+        if ($State.ContainerLocation -ne 'LOCAL') {
+            $repoBasePrefix = ([string]$State.RemoteRepoBase).TrimEnd('/') + '/'
+            if (-not $labelRepoPath -or -not ([string]$labelRepoPath).StartsWith($repoBasePrefix, [System.StringComparison]::Ordinal)) {
+                $contact = Get-ImpactAdminContactText -SiteSettings $State.Metadata['SiteSettings']
+                $where = if ($labelRepoPath) { "from the folder $labelRepoPath" } else { 'by an older IMPACT version (no folder recorded)' }
+                Write-Log "Running container $($State.ContainerName) was started $where, outside $repoBasePrefix; not managed (spec 7.2)." 'Warn'
+                [System.Windows.Forms.MessageBox]::Show("A container named '$($State.ContainerName)' runs on the workstation. It was started $where, outside your repository folder $repoBasePrefix, probably by IMPACT version 2.0 from the shared account.`n`nIMPACT does not manage it, so that no work in that other folder is lost. Please tell $contact, who can save its results and stop it.", 'Container of an older version', 'OK', 'Warning') | Out-Null
+                return 'back'
+            }
+        }
+        $tunnelHere = ((Get-ImpactAccessMode -State $State) -eq 'tunnel')
+        # Through the tunnel, the port must come from the container itself (spec 7.2): when
+        # Docker did not tell it, the state is UNKNOWN and no tunnel is started.
+        $portUnknown = ($tunnelHere -and -not $State.Metadata.Recovered.Port)
+        $portDisplay = if ($State.Metadata.Recovered.Port) { ($State.Metadata.Recovered.Port -split '\s+')[0] } elseif ($portUnknown) { $null } else { '8787' }
+        # Spec 7.8: the password is never displayed (and reconnecting needs none). Through the
+        # tunnel the address is known only once the tunnel is up; the window shows it then.
+        $addressLine = if ($tunnelHere) { 'The address is shown in the next window as soon as this PC is connected to the container.' } else { "URL: $(Get-ImpactSessionAddress -State $State -Port $portDisplay)" }
+        [System.Windows.Forms.MessageBox]::Show("Container '$($State.ContainerName)' already running.`n`n$addressLine`nUser: rstudio`nPassword: the one you chose for this container","Container already running",'OK','Information') | Out-Null
+        Write-Log "Resumed existing container $($State.ContainerName) (port $portDisplay)." 'Info'
+        $State.Metadata.ActiveRepoPath = if ($State.ContainerLocation -eq 'LOCAL') { $State.Paths.LocalRepo } else { $State.Paths.RemoteRepo }
+        $State.Metadata.ActiveIsRemote = ($State.ContainerLocation -like 'REMOTE@*')
         $otherRepoPath = Get-DifferentLabelRepoPath -LabelPath $labelRepoPath -SelectedPath $State.Metadata.ActiveRepoPath
         if ($otherRepoPath) {
             Write-Log "Running container '$($State.ContainerName)' uses repository folder '$otherRepoPath', not the selected '$($State.Metadata.ActiveRepoPath)'." 'Warn'
@@ -1442,6 +1462,9 @@ function Show-ContainerManager {
     $lblPortError.Font = New-Object System.Drawing.Font('Segoe UI',8,[System.Drawing.FontStyle]::Regular)
     $form.Controls.Add($lblPort); $form.Controls.Add($txtPort); $form.Controls.Add($lblPortError)
     $txtPort.Add_TextChanged({
+        # REMOTE through the tunnel the box only shows the chosen workstation port (read-only),
+        # which may lie outside 8787-8799 (PORT_MIN to PORT_MAX).
+        if ($txtPort.ReadOnly) { $lblPortError.Text = ''; return }
         $result = Test-PortValue -Port $txtPort.Text.Trim()
         if ($result.Valid) {
             $lblPortError.Text = ''
@@ -1665,7 +1688,8 @@ function Show-ContainerManager {
         $State.Metadata['TunnelPcPort'] = $null
         if ($knownTunnel -and (Test-ImpactSessionTunnel -State $State)) { $State.Metadata['TunnelPcPort'] = [int]$knownTunnel['PcPort'] }
     }
-    Update-InfoBox -Status ($(if($isRunning){'RUNNING'}elseif($dockerUnreachable){'UNKNOWN'}else{'STOPPED'}))
+    $openStatus = if ($isRunning -and $portUnknown) { 'UNKNOWN' } elseif ($isRunning) { 'RUNNING' } elseif ($dockerUnreachable) { 'UNKNOWN' } else { 'STOPPED' }
+    Update-InfoBox -Status $openStatus
 
     # While the window is open, the tunnel is checked every 45 seconds (spec 7.3). When it
     # is no longer good, IMPACT sets it up again by itself once the workstation answers.
@@ -1842,13 +1866,17 @@ function Show-ContainerManager {
 
         # F93: Get-NextAvailablePort returns the first port of the range even when every port
         # is taken, so check that case and explain it instead of a plain "port conflict".
+        # REMOTE through the tunnel: the workstation port was chosen above from PORT_MIN to
+        # PORT_MAX, and a port taken at the same moment is handled at the start itself
+        # (Invoke-ImpactDockerRun), so these checks of 8787-8799 are skipped.
+        $checkFixedPorts = ((Get-ImpactAccessMode -State $State) -ne 'tunnel')
         $freePort = Get-NextAvailablePort -UsedPorts $freshUsedPorts
-        if ($freshUsedPorts -contains $freePort) {
+        if ($checkFixedPorts -and $freshUsedPorts -contains $freePort) {
             $portWhere = if ($State.ContainerLocation -eq 'LOCAL') { 'on this computer' } else { 'on the workstation' }
             [System.Windows.Forms.MessageBox]::Show("All RStudio ports (8787-8799) are already in use by other containers $portWhere.`n`nStop one of them (or ask a colleague to stop theirs), then click Start again.",'No free port','OK','Warning') | Out-Null
             return
         }
-        if ($freshUsedPorts -contains $portOverride) {
+        if ($checkFixedPorts -and $freshUsedPorts -contains $portOverride) {
             # Enter a free port for the user, so a second click on Start simply works.
             $txtPort.Text = $freePort
             [System.Windows.Forms.MessageBox]::Show("Port $portOverride is already in use by another container.`n`nPort $freePort is free and has been entered in the Port box. Click Start again to use it.", 'Port conflict', 'OK', 'Warning') | Out-Null
@@ -2552,7 +2580,7 @@ function Show-ContainerManager {
         # Refresh port scan immediately before docker run to catch races
         $freshUsedPorts = Get-UsedPorts -ContextArgs (Get-DockerContextArgs -State $State)
         $chosenPort = if ($portOverride) { $portOverride } else { '8787' }
-        if ($freshUsedPorts -contains $chosenPort) {
+        if ($checkFixedPorts -and $freshUsedPorts -contains $chosenPort) {
             & $removeFreshVolumes
             [System.Windows.Forms.MessageBox]::Show("Port $chosenPort was just taken by another container. Choose a different port.", 'Port conflict', 'OK', 'Error') | Out-Null
             return
@@ -3091,7 +3119,12 @@ function Invoke-ImpactGui {
                     return
                 }
                 if ($prepOk) { $step++ }
-                else { $step = 4 } # cancelled/failed - back to location
+                else {
+                    # Cancelled or failed: back to the location window. A failed "Reconnect"
+                    # (for example no VPN) also leads there, instead of trying again forever.
+                    $state.Metadata['ReconnectRepo'] = $null
+                    $step = 4
+                }
             }
             6 { # Container manager
                 # F83: discard the returned state object. Uncaptured, PowerShell printed the

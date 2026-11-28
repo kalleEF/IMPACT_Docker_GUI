@@ -681,6 +681,7 @@ After the container is stopped, IMPACT looks at the repository (on your PC in lo
 | **Invalid port** (local) | Enter a number between 8787 and 8799 without a leading zero. |
 | **Port conflict** (local) | Another container uses that port. IMPACT has entered a free port in the Port box; click Start again. |
 | **No free port** (local) | All ports 8787-8799 are in use. Stop one of your containers. |
+| **Container of an older version** (remote) | A container with your container name runs on the workstation, but it was started outside your repository folder, usually by IMPACT version 2.0 from the shared account. IMPACT leaves it alone so that no work in that folder is lost. Tell the administrator named in the message; they save its results and stop it. |
 | "Port ... is already in use" (in **Container start failed**) | Local: choose another port between 8787 and 8799. Remote: IMPACT retries with the next free port by itself (up to three times); click Start again if it still fails. |
 | "Port ... is blocked or reserved by Windows" | Windows (Hyper-V/WSL) reserved it. Choose another port. |
 | **Missing YAML** | Check the file name in the `sim_design.yaml` box. Local mode expects `inputs\sim_design_local.yaml`. |

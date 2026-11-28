@@ -132,7 +132,10 @@ Describe 'SSH tunnel with a real ssh program' -Tag Tunnel {
     }
 
     It 'Stop ends the tunnel, frees the PC port within three seconds and removes the record' -Skip:$script:skip {
-        $r = $script:second.Record
+        # The record as a reopened GUI sees it: read back from tunnels.json, where the start
+        # time comes back as a [datetime]. It must still count as this tunnel.
+        $r = @(InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ P = [int]$script:second.Record.PcPort } { param($P) Get-ImpactTunnelRecords | Where-Object { [int]$_['PcPort'] -eq $P } })[0]
+        $r | Should -Not -BeNullOrEmpty
         InModuleScope 'IMPACT_Docker_GUI' -Parameters @{ R = $r } { param($R) Stop-ImpactTunnel -Record $R } | Should -BeExactly 'Stopped'
         $free = $false
         for ($i = 0; $i -lt 30 -and -not $free; $i++) {

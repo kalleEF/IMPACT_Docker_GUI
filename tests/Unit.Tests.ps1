@@ -5536,7 +5536,7 @@ Describe 'Stop dialog: commit only the files the person ticks' -Tag Unit {
             $env:GIT_CONFIG_GLOBAL = Join-Path $repo '.no-global'
             Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Value ''
             Set-Content -LiteralPath (Join-Path $repo '.gitignore') -Value '.no-global'
-            foreach ($name in 'a.R', 'c.R', 'keep.R') { Set-Content -LiteralPath (Join-Path $repo $name) -Value 'v1' }
+            foreach ($name in 'a.R', 'c.R', 'keep.R', 'gone.R', 'old.R') { Set-Content -LiteralPath (Join-Path $repo $name) -Value 'v1' }
             & git -C $repo init -q
             & git -C $repo add -A
             & git -C $repo -c user.email=t@example.org -c user.name=t commit -q -m init
@@ -5546,10 +5546,16 @@ Describe 'Stop dialog: commit only the files the person ticks' -Tag Unit {
             Set-Content -LiteralPath (Join-Path $repo 'c.R') -Value 'v2'
             & git -C $repo add c.R
             $identity = "-c user.name='t' -c user.email='t@example.org' "
-            $command = Get-ImpactPickedCommitCommand -RepoPath $repo -Message "Pick `$HOME 'two'" -Paths @('a.R', "Grüne 'Wiese'.R") -IdentityPart $identity
+            # A staged deletion and a staged rename, as the RStudio Git pane or
+            # impact-update-setup leave them: their old names exist neither in the index nor
+            # on disk, so they go to 'commit --only' but not to 'git add'.
+            & git -C $repo rm -q gone.R
+            & git -C $repo mv old.R renamed.R
+            $picked = @('a.R', "Grüne 'Wiese'.R", 'gone.R', 'renamed.R', 'old.R')
+            $command = Get-ImpactPickedCommitCommand -RepoPath $repo -Message "Pick `$HOME 'two'" -Paths $picked -AddPaths @('a.R', "Grüne 'Wiese'.R", 'renamed.R') -IdentityPart $identity
             $out = @(& bash -c $command 2>&1)
             $LASTEXITCODE | Should -Be 0 -Because ($out -join "`n")
-            @(& git -C $repo -c core.quotePath=false show --name-only --format= HEAD) | Should -Be @("Grüne 'Wiese'.R", 'a.R')
+            @(& git -C $repo -c core.quotePath=false show --name-status --no-renames --format= HEAD) | Should -Be @("A`tGrüne 'Wiese'.R", "M`ta.R", "D`tgone.R", "D`told.R", "A`trenamed.R")
             (& git -C $repo log -1 --format=%s) | Should -BeExactly "Pick `$HOME 'two'"
             @(& git -C $repo status --porcelain) | Should -Contain 'M  c.R'
             @(& git -C $repo status --porcelain) | Should -Contain '?? secret.txt'
@@ -5565,5 +5571,67 @@ Describe 'Stop dialog: commit only the files the person ticks' -Tag Unit {
         $command | Should -Not -Match 'touch x'
         $command | Should -Not -Match 'rm -rf'
         $command | Should -Match 'commit --only -F'
+    }
+}
+
+
+Describe 'Fixes from the review before the walk-through' -Tag Unit {
+    BeforeAll {
+        $script:savedTunnelsFile = $env:IMPACT_TUNNELS_FILE
+        $script:revDir = Join-Path ([System.IO.Path]::GetTempPath()) "impact_rev_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+        New-Item -ItemType Directory -Path $script:revDir -Force | Out-Null
+        $env:IMPACT_TUNNELS_FILE = Join-Path $script:revDir 'tunnels.json'
+    }
+    AfterAll {
+        $env:IMPACT_TUNNELS_FILE = $script:savedTunnelsFile
+        Remove-Item -LiteralPath $script:revDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    It 'Recognises its own tunnel from a record that was read back from tunnels.json' {
+        InModuleScope 'IMPACT_Docker_GUI' {
+            $start = [DateTime]::UtcNow.ToString('o')
+            $forward = Get-ImpactTunnelForwardText -PcPort 18787 -WorkstationPort 8801
+            $record = @{ ComputerName = [Environment]::MachineName; ProcessId = 4242; StartTimeUtc = $start; SshPath = '/usr/bin/ssh'
+                         PcPort = 18787; WorkstationPort = 8801; Address = '192.0.2.24'; Account = 'alice'; ContainerName = 'R_alice' }
+            $identity = @{ ComputerName = [Environment]::MachineName; ProcessId = 4242; StartTimeUtc = $start; Path = '/usr/bin/ssh'; CommandLine = "ssh -N -L $forward" }
+            [void](Update-ImpactTunnelRecords -Add $record)
+            $readBack = @(Get-ImpactTunnelRecords)[0]
+            # ConvertFrom-Json gives the start time back as a [datetime].
+            $readBack['StartTimeUtc'] | Should -BeOfType ([datetime])
+            Test-ImpactTunnelIsOurs -Record $readBack -Identity $identity | Should -BeTrue
+            $identity['StartTimeUtc'] = [DateTime]::UtcNow.AddSeconds(5).ToString('o')
+            Test-ImpactTunnelIsOurs -Record $readBack -Identity $identity | Should -BeFalse
+        }
+    }
+    It 'Counts a tunnel as good only when it leads to the port the container uses now' {
+        $state = New-TestSessionState -Location 'REMOTE@192.0.2.24'
+        $state.Metadata['TunnelRecord'] = @{ ProcessId = 4242; PcPort = 18787; WorkstationPort = 8801 }
+        $state.Metadata['ActivePort'] = '8803'
+        Mock Get-ImpactProcessIdentity { throw 'must not be asked' } -ModuleName 'IMPACT_Docker_GUI'
+        Test-ImpactSessionTunnel -State $state | Should -BeFalse
+    }
+    It 'Keeps the session for Reconnect after a failed tunnel attempt, without a process' {
+        Remove-Item -LiteralPath $env:IMPACT_TUNNELS_FILE -Force -ErrorAction SilentlyContinue
+        $state = New-TestSessionState -UserName 'alice' -Location 'REMOTE@192.0.2.24'
+        $state.RemoteUser = 'alice'; $state.RemoteHostIp = '192.0.2.24'; $state.ContainerName = 'R_alice'; $state.SelectedRepo = 'R'
+        $state.Paths.RemoteRepo = '/home/alice/Repositories/R'
+        Mock Select-ImpactPcPort { @{ Port = 18787; Changed = $false } } -ModuleName 'IMPACT_Docker_GUI'
+        Mock Start-ImpactTunnel {
+            $rec = @{ ComputerName = [Environment]::MachineName; ProcessId = 999999; StartTimeUtc = 'x'; SshPath = 'ssh'; PcPort = 18787; WorkstationPort = 8801
+                      Address = '192.0.2.24'; Account = 'alice'; ContainerName = 'R_alice'; UserName = 'alice'; RepoFolder = 'R'; LogFile = '' }
+            @{ Process = [pscustomobject]@{ Id = 999999 }; Record = $rec }
+        } -ModuleName 'IMPACT_Docker_GUI'
+        Mock Wait-ImpactTunnelReady { 'NotReady' } -ModuleName 'IMPACT_Docker_GUI'
+        Mock Get-ImpactProcessIdentity { $null } -ModuleName 'IMPACT_Docker_GUI'
+        $result = Start-ImpactSessionTunnel -State $state -WorkstationPort 8801 -MaxSeconds 1
+        $result.Ok | Should -BeFalse
+        $records = @(InModuleScope 'IMPACT_Docker_GUI' { Get-ImpactTunnelRecords })
+        $records.Count | Should -Be 1
+        [int]$records[0]['ProcessId'] | Should -Be -1
+        @(Get-ImpactReconnectCandidates).Count | Should -Be 1
+    }
+    It 'Finds the version 2.0 volumes of a GitHub name with a hyphen' {
+        $old = Get-ImpactOldVolumeNames -UserName 'jane-doe'
+        $old.Output | Should -Be 'impactncd_germany_output_jane_doe'
+        $old.Synthpop | Should -Be 'impactncd_germany_synthpop_jane_doe'
     }
 }

@@ -531,7 +531,7 @@ function Test-RemoteSSHKeyFiles {
         'KeyMissing'     { "Your SSH key was not found on the workstation ($remoteIp).`n`nClose IMPACT and start it again. The remote setup step copies your key to the workstation." }
         'Unreachable'    { "IMPACT cannot reach the workstation ($remoteIp).`n`nPlease check that you are connected to the institute network (or the VPN when working from home) and that the workstation is switched on, then press Start again." }
         'HostKeyChanged' { "The workstation ($remoteIp) identified itself with a different SSH host key than the one this PC remembers. This is expected after the workstation was reinstalled, but it can also mean that the connection is being intercepted.`n`nAsk the workstation admin whether it was reinstalled. If it was, run this command in PowerShell and then start IMPACT again:`n  ssh-keygen -R $remoteIp" }
-        default          { "IMPACT could not log in to the workstation ($remoteIp) with your SSH key.`n`nClose IMPACT and start it again. The remote setup step will ask for the workstation password and set up your key again." }
+        default          { "The workstation ($remoteIp) no longer accepts the SSH key of this PC.`n`nClose IMPACT and start it again: it then shows your public key, which the administrator of the workstation enrols for your account." }
     }
 
     Write-Log "Remote SSH key check result: $status" $(if ($status -eq 'OK') { 'Info' } else { 'Warn' })
@@ -1506,20 +1506,29 @@ function Get-ImpactPickedCommitCommand {
         'git commit --only' commits exactly them and leaves every other staged change
         staged. When the picked files hold no change, the marker
         __IMPACT_NOTHING_TO_COMMIT__ is printed instead.
+        AddPaths are the names given to 'git add': the picked names that still exist in
+        the index or on disk. A staged deletion and the old name of a staged rename exist in
+        neither, and 'git add' would stop with "did not match any files"; 'commit --only'
+        takes them from the last commit. Without AddPaths every picked name is added.
     #>
     param(
         [Parameter(Mandatory)][string]$RepoPath,
         [Parameter(Mandatory)][string]$Message,
         [Parameter(Mandatory)][string[]]$Paths,
-        [string]$IdentityPart = ''
+        [string]$IdentityPart = '',
+        [AllowEmptyCollection()][string[]]$AddPaths = $null
     )
     $utf8 = New-Object System.Text.UTF8Encoding($false)
+    if ($null -eq $AddPaths) { $AddPaths = $Paths }
     $pathsB64 = [Convert]::ToBase64String($utf8.GetBytes(($Paths -join "`0") + "`0"))
+    # An empty list stays an empty file (no lone NUL), so the add step is skipped for it.
+    $addText = if (@($AddPaths).Count -gt 0) { (@($AddPaths) -join "`0") + "`0" } else { '' }
+    $addB64 = [Convert]::ToBase64String($utf8.GetBytes($addText))
     $msgB64 = [Convert]::ToBase64String($utf8.GetBytes($Message))
     $repo = ConvertTo-PosixShellLiteral -Value $RepoPath
-    return ("cd $repo && p=`$(mktemp) && m=`$(mktemp) && trap 'rm -f `"`$p`" `"`$m`"' EXIT && " +
-        "printf '%s' '$pathsB64' | base64 -d > `"`$p`" && printf '%s' '$msgB64' | base64 -d > `"`$m`" && " +
-        "git --literal-pathspecs add -A --pathspec-from-file=`"`$p`" --pathspec-file-nul && " +
+    return ("cd $repo && p=`$(mktemp) && a=`$(mktemp) && m=`$(mktemp) && trap 'rm -f `"`$p`" `"`$a`" `"`$m`"' EXIT && " +
+        "printf '%s' '$pathsB64' | base64 -d > `"`$p`" && printf '%s' '$addB64' | base64 -d > `"`$a`" && printf '%s' '$msgB64' | base64 -d > `"`$m`" && " +
+        "{ [ ! -s `"`$a`" ] || git --literal-pathspecs add -A --pathspec-from-file=`"`$a`" --pathspec-file-nul; } && " +
         "if xargs -0 git --literal-pathspecs diff --cached --quiet HEAD -- < `"`$p`" 2>/dev/null; then echo __IMPACT_NOTHING_TO_COMMIT__; " +
         "else git --literal-pathspecs ${IdentityPart}commit --only -F `"`$m`" --pathspec-from-file=`"`$p`" --pathspec-file-nul; fi")
 }
@@ -1598,13 +1607,18 @@ function Show-GitCommitDialog {
     $form.AcceptButton=$btnCancel; $form.CancelButton=$btnCancel; $form.Controls.Add($btnOk); $form.Controls.Add($btnCancel)
     $result = $form.ShowDialog()
     if ($result -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+    # Paths: every ticked name, old names of renamed files included (for 'commit --only').
+    # AddPaths: the names 'git add' may get; a staged deletion ('D' in the first column) and
+    # the old name of a staged rename exist neither in the index nor on disk.
     $paths = @()
+    $addPaths = @()
     foreach ($k in $list.CheckedIndices) {
         $entry = $entries[[int]$k]
         $paths += $entry.Path
         if ($entry.OrigPath) { $paths += $entry.OrigPath }
+        if ($entry.Index -ne 'D') { $addPaths += $entry.Path }
     }
-    return @{ Message=$txtMsg.Text.Trim(); Push=$chkPush.Checked; Paths=$paths }
+    return @{ Message=$txtMsg.Text.Trim(); Push=$chkPush.Checked; Paths=$paths; AddPaths=$addPaths }
 }
 
 function Invoke-GitPushWithImpactKey {
@@ -1771,6 +1785,7 @@ function Invoke-GitChangeDetection {
 
     $doCommit = $false
     $pickedPaths = @()   # the files ticked in the Stop dialog (empty: every file)
+    $pickedAddPaths = @()   # of those, the names 'git add' may get (see Show-GitCommitDialog)
     $doPush = $false
     $msg = ''
     # Text for a successful push; changed below when only older commits are pushed.
@@ -1797,7 +1812,10 @@ function Invoke-GitChangeDetection {
             $doPush = [bool]$dialogResult.Push
             # The files ticked in the dialog. Without a list (an older caller) every file
             # git lists is committed, as before.
-            if ($dialogResult.ContainsKey('Paths') -and @($dialogResult.Paths).Count -gt 0) { $pickedPaths = @($dialogResult.Paths) }
+            if ($dialogResult.ContainsKey('Paths') -and @($dialogResult.Paths).Count -gt 0) {
+                $pickedPaths = @($dialogResult.Paths)
+                $pickedAddPaths = if ($dialogResult.ContainsKey('AddPaths')) { @($dialogResult.AddPaths) } else { $pickedPaths }
+            }
         } else {
             Write-Log 'User skipped git commit/push.' 'Info'
             # Skipping the new changes should not also hide commits that were made
@@ -1848,7 +1866,7 @@ function Invoke-GitChangeDetection {
                 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($msg))
                 $commitCmd = "cd $(ConvertTo-PosixShellLiteral -Value $RepoPath) && git add -A && if git diff --cached --quiet; then echo __IMPACT_NOTHING_TO_COMMIT__; else printf '%s' '$b64' | base64 -d | git ${idPart}commit -F -; fi"
                 # Only the ticked files (Show-GitCommitDialog).
-                if ($pickedPaths) { $commitCmd = Get-ImpactPickedCommitCommand -RepoPath $RepoPath -Message $msg -Paths $pickedPaths -IdentityPart $idPart }
+                if ($pickedPaths) { $commitCmd = Get-ImpactPickedCommitCommand -RepoPath $RepoPath -Message $msg -Paths $pickedPaths -AddPaths $pickedAddPaths -IdentityPart $idPart }
                 $global:LASTEXITCODE = 0
                 $commitOut = & ssh -n -i $State.Paths.SshPrivate -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o ConnectTimeout=15 -o BatchMode=yes (Get-RemoteHostString -State $State) $commitCmd 2>&1
                 $commitCode = $LASTEXITCODE
@@ -1866,7 +1884,12 @@ function Invoke-GitChangeDetection {
                     # '--' is quoted so that PowerShell hands it on in every case and a
                     # name that starts with '-' is never read as an option;
                     # 'commit --only' leaves every other staged change staged.
-                    $commitOut = if ($pickedPaths) { @(git --literal-pathspecs add -A '--' @pickedPaths 2>&1) } else { @(git add -A 2>&1) }
+                    $commitOut = @()
+                    if ($pickedPaths) {
+                        if ($pickedAddPaths) { $commitOut = @(git --literal-pathspecs add -A '--' @pickedAddPaths 2>&1) }
+                    } else {
+                        $commitOut = @(git add -A 2>&1)
+                    }
                     $commitCode = $LASTEXITCODE
                     if ($commitCode -eq 0) {
                         $global:LASTEXITCODE = 0
@@ -5140,7 +5163,11 @@ function Test-ImpactTunnelIsOurs {
     $pathCompare = if ($IsWindows) { $ignoreCase } else { [System.StringComparison]::Ordinal }
     if (-not [string]::Equals([string]$Record['ComputerName'], [string]$Identity['ComputerName'], $ignoreCase)) { return $false }
     if ([int]$Record['ProcessId'] -ne [int]$Identity['ProcessId']) { return $false }
-    if (-not $Record['StartTimeUtc'] -or -not [string]::Equals([string]$Record['StartTimeUtc'], [string]$Identity['StartTimeUtc'], [System.StringComparison]::Ordinal)) { return $false }
+    # ConvertFrom-Json (Read-ImpactJsonFile) turns the stored start time text back into a
+    # [datetime]; it is turned into the same text form ('o') before the comparison.
+    $recordStart = $Record['StartTimeUtc']
+    if ($recordStart -is [datetime]) { $recordStart = $recordStart.ToUniversalTime().ToString('o') }
+    if (-not $recordStart -or -not [string]::Equals([string]$recordStart, [string]$Identity['StartTimeUtc'], [System.StringComparison]::Ordinal)) { return $false }
     if (-not $Record['SshPath'] -or -not [string]::Equals([string]$Record['SshPath'], [string]$Identity['Path'], $pathCompare)) { return $false }
     $forward = Get-ImpactTunnelForwardText -PcPort ([int]$Record['PcPort']) -WorkstationPort ([int]$Record['WorkstationPort'])
     return ([string]$Identity['CommandLine']).Contains("-L $forward")
@@ -5675,7 +5702,10 @@ function Get-ImpactSessionWorkstationPort {
         as '127.0.0.1:8801' or '8801 8802' gives 8801.
     #>
     param([pscustomobject]$State)
-    foreach ($text in @($State.Metadata.ActivePort, $State.Metadata.Recovered.Port)) {
+    # Index access: a missing key gives $null instead of a StrictMode error.
+    $recovered = $State.Metadata['Recovered']
+    $recoveredPort = if ($recovered -is [hashtable]) { $recovered['Port'] } else { $null }
+    foreach ($text in @($State.Metadata['ActivePort'], $recoveredPort)) {
         $first = @(("$text".Trim()) -split '\s+')[0]
         if ($first -match '(?:^|:)(\d{1,5})$') { return [int]$Matches[1] }
     }
@@ -5742,7 +5772,14 @@ function Start-ImpactSessionTunnel {
         Write-Log "RStudio did not answer through the tunnel within $MaxSeconds seconds." 'Error'
     }
     [void](Stop-ImpactTunnel -Record $result.Record)
-    $State.Metadata['TunnelRecord'] = $null
+    # The session stays listed for "Reconnect" in the first window (spec 7.1): the record is
+    # kept without a process (ProcessId -1, no start time), so it never counts as a running
+    # tunnel, and the next tunnel of this session replaces it.
+    $keep = $result.Record.Clone()
+    $keep['ProcessId'] = -1
+    $keep['StartTimeUtc'] = $null
+    [void](Update-ImpactTunnelRecords -Add $keep)
+    $State.Metadata['TunnelRecord'] = $keep
     $State.Metadata['TunnelPcPort'] = $null
     return @{ Ok = $false; Kind = $kind; Message = (Get-ImpactTunnelFailureMessage -Kind $kind -Address $State.RemoteHostIp -Contact $contact) }
 }
@@ -5756,6 +5793,11 @@ function Test-ImpactSessionTunnel {
     param([pscustomobject]$State)
     $record = $State.Metadata['TunnelRecord']
     if (-not $record) { return $false }
+    # The tunnel must lead to the workstation port that the person's container uses now: an
+    # old tunnel can outlive a Stop and Start done from another PC, and its port may belong
+    # to a colleague's container by then.
+    $wsPort = Get-ImpactSessionWorkstationPort -State $State
+    if ($wsPort -gt 0 -and $wsPort -ne [int]$record['WorkstationPort']) { return $false }
     $identity = Get-ImpactProcessIdentity -ProcessId ([int]$record['ProcessId'])
     if (-not (Test-ImpactTunnelIsOurs -Record $record -Identity $identity)) { return $false }
     return (Test-ImpactRStudioAnswer -Port ([int]$record['PcPort']))
@@ -7030,9 +7072,11 @@ function Get-ImpactOldVolumeNames {
         looks for these names too. No target folder is recorded for them.
     #>
     param([Parameter(Mandatory)][string]$UserName)
+    # Version 2.0 replaced every character other than letters, digits and '_' with '_'
+    # (for example 'jane-doe' gave impactncd_germany_output_jane_doe).
     return [pscustomobject]@{
-        Output   = "impactncd_germany_output_$UserName"
-        Synthpop = "impactncd_germany_synthpop_$UserName"
+        Output   = ("impactncd_germany_output_$UserName" -replace '[^a-zA-Z0-9_]', '_')
+        Synthpop = ("impactncd_germany_synthpop_$UserName" -replace '[^a-zA-Z0-9_]', '_')
     }
 }
 
