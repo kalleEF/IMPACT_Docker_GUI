@@ -402,9 +402,10 @@ test_two_members_write_whatever_their_umask() {
 test_moved_in_file_keeps_its_rights_until_repaired() {
     local folder="$SYS_ROOT_A/Example/outputs"
     # The known limit: a file that is moved in keeps its old rights.
-    # umask 077: a private file (mode 600), whatever umask the login gives (Ubuntu
-    # gives 002 to accounts with a group of their own).
-    as_user alice "umask 077 && echo private >/home/alice/moved.csv && mv /home/alice/moved.csv '$folder/moved.csv'"
+    # A private file (mode 600). chmod sets the mode: on GitHub's runner a new file in
+    # the home folder got mode 664 although as_user sets umask 077 (probably a default
+    # ACL on the home folders there, which takes the place of the umask).
+    as_user alice "echo private >/home/alice/moved.csv && chmod 600 /home/alice/moved.csv && mv /home/alice/moved.csv '$folder/moved.csv'"
     assert_eq 'alice:alice 600' "$(facts "$folder/moved.csv")"
     assert_fails impact_shared_file_is_ok "$folder/moved.csv" "$SYS_GROUP"
     assert_success impact_shared_apply_file "$folder/moved.csv" "$SYS_GROUP"
